@@ -111,13 +111,20 @@ bool has_free_joint(const mjModel* model, int body);
 std::vector<int> free_bodies(const mjModel* model);
 
 /**
- * @brief Set `entity.pos` / `entity.quat` so that its root body is at world pose (`pos`, `quat` w x y z) in the next
- * build_scene (the inverse of the composition build_scene applies).
+ * @brief Pose of the entity's root body in its own model frame (`pos`, `quat` w x y z): the root's MJCF pos and
+ * orientation (euler / axisangle resolved). The entity pose (spawn, get / set state) is this frame's world pose.
  *
  * @return false with `error` set when the MJCF cannot be loaded or has no body.
  */
-bool place_entity_root(SceneEntity& entity, const std::array<double, 3>& pos, const std::array<double, 4>& quat,
-                       std::string& error);
+bool entity_root_offset(const SceneEntity& entity, double pos[3], double quat[4], std::string& error);
+
+/// World pose of a root body at local `off_pos` / `off_quat` in a model frame at world `frame_pos` / `frame_quat`.
+void frame_to_body(const double off_pos[3], const double off_quat[4], const double frame_pos[3],
+                   const double frame_quat[4], double body_pos[3], double body_quat[4]);
+
+/// The model frame's world pose from its root body's (the inverse of frame_to_body).
+void body_to_frame(const double off_pos[3], const double off_quat[4], const double body_pos[3],
+                   const double body_quat[4], double frame_pos[3], double frame_quat[4]);
 
 /**
  * @brief Set the world pose and twist of a body with a free joint and run mj_forward.

@@ -165,6 +165,9 @@ private:
     std::string ns;
     std::array<double, 3> spawn_pos{ { 0.0, 0.0, 0.0 } };  // scene pose at spawn, restored by a state reset
     std::array<double, 4> spawn_quat{ { 1.0, 0.0, 0.0, 0.0 } };
+    // Root body in the model frame: the entity pose (spawn, get / set state) is the model frame's
+    std::array<double, 3> root_pos{ { 0.0, 0.0, 0.0 } };
+    std::array<double, 4> root_quat{ { 1.0, 0.0, 0.0, 0.0 } };
   };
 
   // Joint exchange of one entity; joints are re-resolved on every rebuild
@@ -724,6 +727,10 @@ private:
     {
       return fail(si::srv::SpawnEntity::Response::RESOURCE_PARSE_ERROR, error);
     }
+    if (!entity_root_offset(entity.scene, entity.root_pos.data(), entity.root_quat.data(), error))
+    {
+      return fail(si::srv::SpawnEntity::Response::RESOURCE_PARSE_ERROR, error);
+    }
     entity.ns = req->entity_namespace.empty() ? "/" + name : req->entity_namespace;
     entity.spawn_pos = entity.scene.pos;
     entity.spawn_quat = entity.scene.quat;
@@ -813,31 +820,39 @@ private:
     std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string name = bare(req->entity);
-    const int body = exists(name) ? entity_root_body(model_, name) : world_object(name);
+    const Entity* entity = find(name);
+    const int body = entity ? entity_root_body(model_, name) : world_object(name);
     if (body < 0)
     {
       res->result.result = Result::RESULT_NOT_FOUND;
       res->result.error_message = "no entity '" + name + "'";
       return;
     }
+    // An entity's model frame (as spawned), a world object's body frame
+    const Entity none;
+    const Entity& e = entity ? *entity : none;
+    mjtNum pos[3], quat[4], arm[3], spin[3];
+    body_to_frame(e.root_pos.data(), e.root_quat.data(), data_->xpos + 3 * body, data_->xquat + 4 * body, pos, quat);
+    mjtNum vel[6];  // angular, linear at the body origin; world frame
+    mj_objectVelocity(model_, data_, mjOBJ_XBODY, body, vel, 0);
+    mju_sub3(arm, pos, data_->xpos + 3 * body);
+    mju_cross(spin, vel, arm);
     auto& s = res->state;
     s.header.frame_id = "world";
     s.header.stamp = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
-    s.pose.position.x = data_->xpos[3 * body];
-    s.pose.position.y = data_->xpos[3 * body + 1];
-    s.pose.position.z = data_->xpos[3 * body + 2];
-    s.pose.orientation.w = data_->xquat[4 * body];
-    s.pose.orientation.x = data_->xquat[4 * body + 1];
-    s.pose.orientation.y = data_->xquat[4 * body + 2];
-    s.pose.orientation.z = data_->xquat[4 * body + 3];
-    mjtNum vel[6];  // angular, linear; world frame
-    mj_objectVelocity(model_, data_, mjOBJ_BODY, body, vel, 0);
+    s.pose.position.x = pos[0];
+    s.pose.position.y = pos[1];
+    s.pose.position.z = pos[2];
+    s.pose.orientation.w = quat[0];
+    s.pose.orientation.x = quat[1];
+    s.pose.orientation.y = quat[2];
+    s.pose.orientation.z = quat[3];
     s.twist.angular.x = vel[0];
     s.twist.angular.y = vel[1];
     s.twist.angular.z = vel[2];
-    s.twist.linear.x = vel[3];
-    s.twist.linear.y = vel[4];
-    s.twist.linear.z = vel[5];
+    s.twist.linear.x = vel[3] + spin[0];
+    s.twist.linear.y = vel[4] + spin[1];
+    s.twist.linear.z = vel[5] + spin[2];
     res->result.result = Result::RESULT_OK;
   }
 
@@ -866,45 +881,44 @@ private:
     const bool moving = lin[0] != 0.0 || lin[1] != 0.0 || lin[2] != 0.0 || ang[0] != 0.0 || ang[1] != 0.0 ||
                         ang[2] != 0.0;
     Entity* entity = find(name);
-    // A fixed entity moves by its scene pose (kept by later rebuilds); solved before the sim lock
-    SceneEntity placed;
-    std::string error;
+    // The requested pose is the entity's model frame (a world object's body frame); its root body goes there
+    const Entity none;
+    const Entity& e = entity ? *entity : none;
+    mjtNum body_pos[3], body_quat[4];
+    frame_to_body(e.root_pos.data(), e.root_quat.data(), pos.data(), quat.data(), body_pos, body_quat);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int body = entity ? entity_root_body(model_, name) : world_object(name);
+    if (body < 0)
     {
-      std::lock_guard<std::mutex> lock(mutex_);
-      const int body = entity ? entity_root_body(model_, name) : world_object(name);
-      if (body < 0)
-      {
-        return fail(Result::RESULT_NOT_FOUND, "no entity '" + name + "'");
-      }
-      if (has_free_joint(model_, body))
-      {
-        set_free_body_state(model_, data_, body, pos.data(), quat.data(), lin, ang);
-        res->result.result = Result::RESULT_OK;
-        return;
-      }
+      return fail(Result::RESULT_NOT_FOUND, "no entity '" + name + "'");
+    }
+    if (has_free_joint(model_, body))
+    {
+      // the free joint's linear velocity is the body origin's
+      mjtNum arm[3], spin[3], body_lin[3];
+      mju_sub3(arm, body_pos, pos.data());
+      mju_cross(spin, ang, arm);
+      mju_add3(body_lin, lin, spin);
+      set_free_body_state(model_, data_, body, body_pos, body_quat, body_lin, ang);
+      res->result.result = Result::RESULT_OK;
+      return;
     }
     if (moving)
     {
       return fail(Result::RESULT_OPERATION_FAILED, "'" + name + "' is fixed to the world: twist must be zero");
     }
-    placed = entity->scene;
-    if (!place_entity_root(placed, pos, quat, error))
-    {
-      return fail(Result::RESULT_OPERATION_FAILED, error);
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    const int body = entity_root_body(model_, name);
-    mju_copy3(model_->body_pos + 3 * body, pos.data());
-    mju_copy4(model_->body_quat + 4 * body, quat.data());
+    // A fixed entity moves by its scene pose (kept by later rebuilds) and, now, its compiled root
+    mju_copy3(model_->body_pos + 3 * body, body_pos);
+    mju_copy4(model_->body_quat + 4 * body, body_quat);
     // A mocap root (an anchored rig) is posed by mocap_pos / mocap_quat; body_pos only seeds them at a reset
     if (const int mocap = model_->body_mocapid[body]; mocap >= 0)
     {
-      mju_copy3(data_->mocap_pos + 3 * mocap, pos.data());
-      mju_copy4(data_->mocap_quat + 4 * mocap, quat.data());
+      mju_copy3(data_->mocap_pos + 3 * mocap, body_pos);
+      mju_copy4(data_->mocap_quat + 4 * mocap, body_quat);
     }
     mj_forward(model_, data_);
-    entity->scene.pos = placed.pos;
-    entity->scene.quat = placed.quat;
+    entity->scene.pos = pos;
+    entity->scene.quat = quat;
     res->result.result = Result::RESULT_OK;
   }
 

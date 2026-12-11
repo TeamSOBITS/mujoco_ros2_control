@@ -398,37 +398,41 @@ std::vector<int> free_bodies(const mjModel* model)
   return bodies;
 }
 
-bool place_entity_root(SceneEntity& entity, const std::array<double, 3>& pos, const std::array<double, 4>& quat,
-                       std::string& error)
+bool entity_root_offset(const SceneEntity& entity, double pos[3], double quat[4], std::string& error)
 {
   SpecPtr spec = copy_or_parse(entity, error);
   if (!spec)
   {
     return false;
   }
-  mjtNum own[4];
-  mjsBody* root = root_body(spec.get(), entity.name, own, error);
+  mjsBody* root = root_body(spec.get(), entity.name, quat, error);
   if (!root)
   {
     return false;
   }
-  // build_scene: world = (entity.pos + R(entity.quat) * root.pos, entity.quat * own), solved for entity.pos / quat
-  mjtNum q[4], target[4], own_inv[4], offset[3];
-  mju_copy4(target, quat.data());
-  mju_normalize4(target);
-  mju_negQuat(own_inv, own);
-  mju_mulQuat(q, target, own_inv);
-  mju_normalize4(q);
-  mju_rotVecQuat(offset, root->pos, q);
-  for (int i = 0; i < 3; i++)
-  {
-    entity.pos[i] = pos[i] - offset[i];
-  }
-  for (int i = 0; i < 4; i++)
-  {
-    entity.quat[i] = q[i];
-  }
+  mju_copy3(pos, root->pos);
   return true;
+}
+
+void frame_to_body(const double off_pos[3], const double off_quat[4], const double frame_pos[3],
+                   const double frame_quat[4], double body_pos[3], double body_quat[4])
+{
+  mjtNum offset[3];
+  mju_rotVecQuat(offset, off_pos, frame_quat);
+  mju_add3(body_pos, frame_pos, offset);
+  mju_mulQuat(body_quat, frame_quat, off_quat);
+  mju_normalize4(body_quat);
+}
+
+void body_to_frame(const double off_pos[3], const double off_quat[4], const double body_pos[3],
+                   const double body_quat[4], double frame_pos[3], double frame_quat[4])
+{
+  mjtNum inv[4], offset[3];
+  mju_negQuat(inv, off_quat);
+  mju_mulQuat(frame_quat, body_quat, inv);
+  mju_normalize4(frame_quat);
+  mju_rotVecQuat(offset, off_pos, frame_quat);
+  mju_sub3(frame_pos, body_pos, offset);
 }
 
 void set_free_body_state(const mjModel* model, mjData* data, int body, const double pos[3], const double quat[4],

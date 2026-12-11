@@ -335,6 +335,10 @@ TEST_F(SceneBuilderTest, EulerRootComposesWithTheSpawnYaw)
   const int root = mujoco_ros2_control::entity_root_body(model_, "a");
   const mjtNum* q = data_->xquat + 4 * root;
   EXPECT_NEAR(2.0 * std::atan2(q[3], q[0]), 1.5, 1e-9);  // 0.5 spawn + 1.0 own
+  double off_pos[3], off_quat[4];
+  std::string error;
+  ASSERT_TRUE(mujoco_ros2_control::entity_root_offset(a, off_pos, off_quat, error)) << error;
+  EXPECT_NEAR(2.0 * std::atan2(off_quat[3], off_quat[0]), 1.0, 1e-9);  // the offset has the root's own yaw
 }
 
 TEST_F(SceneBuilderTest, FreeBodiesAreTheWorldsAndEntitiesMovableRoots)
@@ -348,22 +352,36 @@ TEST_F(SceneBuilderTest, FreeBodiesAreTheWorldsAndEntitiesMovableRoots)
   EXPECT_FALSE(mujoco_ros2_control::has_free_joint(model_, mujoco_ros2_control::entity_root_body(model_, "a")));
 }
 
-TEST_F(SceneBuilderTest, PlacedRootLandsAtTheRequestedPoseAndKeepsItThroughRebuilds)
+// The entity pose is its model frame: the spawn pose comes back from the compiled root, and a new frame pose put
+// in the scene lands the root where frame_to_body says
+TEST_F(SceneBuilderTest, TheEntityPoseIsItsModelFrame)
 {
   auto a = bot("a", 1.0, 0.0, 0.3);
   rebuild({ a }, { a });
   std::string error;
+  double off_pos[3], off_quat[4];
+  ASSERT_TRUE(mujoco_ros2_control::entity_root_offset(a, off_pos, off_quat, error)) << error;
+  EXPECT_NEAR(off_pos[2], 0.1, 1e-12);  // kBot's root sits 0.1 m above its model frame
+  int root = mujoco_ros2_control::entity_root_body(model_, "a");
+  double pos[3], quat[4];
+  mujoco_ros2_control::body_to_frame(off_pos, off_quat, data_->xpos + 3 * root, data_->xquat + 4 * root, pos, quat);
+  EXPECT_NEAR(pos[0], 1.0, 1e-9);
+  EXPECT_NEAR(pos[2], 0.0, 1e-9);
+  EXPECT_NEAR(2.0 * std::atan2(quat[3], quat[0]), 0.3, 1e-9);
+
   const double yaw = -0.7;
-  ASSERT_TRUE(mujoco_ros2_control::place_entity_root(a, { { 2.0, -1.0, 0.4 } },
-                                                     { { std::cos(yaw / 2), 0.0, 0.0, std::sin(yaw / 2) } }, error))
-      << error;
+  a.pos = { { 2.0, -1.0, 0.4 } };
+  a.quat = { { std::cos(yaw / 2), 0.0, 0.0, std::sin(yaw / 2) } };
+  double body_pos[3], body_quat[4];
+  mujoco_ros2_control::frame_to_body(off_pos, off_quat, a.pos.data(), a.quat.data(), body_pos, body_quat);
+  EXPECT_NEAR(body_pos[2], 0.5, 1e-9);
   rebuild({ a });
-  const int root = mujoco_ros2_control::entity_root_body(model_, "a");
-  EXPECT_NEAR(data_->xpos[3 * root + 0], 2.0, 1e-9);
-  EXPECT_NEAR(data_->xpos[3 * root + 1], -1.0, 1e-9);
-  EXPECT_NEAR(data_->xpos[3 * root + 2], 0.4, 1e-9);
-  const mjtNum* q = data_->xquat + 4 * root;
-  EXPECT_NEAR(2.0 * std::atan2(q[3], q[0]), yaw, 1e-9);
+  root = mujoco_ros2_control::entity_root_body(model_, "a");
+  for (int i = 0; i < 3; i++)
+  {
+    EXPECT_NEAR(data_->xpos[3 * root + i], body_pos[i], 1e-9);
+  }
+  EXPECT_NEAR(2.0 * std::atan2(data_->xquat[4 * root + 3], data_->xquat[4 * root]), yaw, 1e-9);
   EXPECT_DOUBLE_EQ(qpos("a/slide"), 0.5);  // joints carried
 }
 
