@@ -1,0 +1,104 @@
+/**
+ * Copyright (c) 2026, the mujoco_ros2_control authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <array>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <mujoco/mujoco.h>
+
+namespace mujoco_ros2_control
+{
+
+/**
+ * @brief A robot (or object) MJCF spawned into a world at a pose.
+ *
+ * Every element of the entity is named "<name>/<original name>" in the scene, so several copies of one robot can
+ * coexist. The entity's own keyframes are not carried into the scene: `apply_entity_keyframe` sets them by name.
+ */
+/// A parsed MJCF, shared read-only between rebuilds (each build works on a copy).
+using SpecHandle = std::shared_ptr<const mjSpec>;
+
+/**
+ * @brief Parse an MJCF file, or `xml` when non-empty (relative assets then resolve from `file`'s directory).
+ *
+ * Retries the parse when MuJoCo reports "unknown error in attribute": MuJoCo 3.12 checks errno after a
+ * reallocation in StringToVector, and glibc may leave errno set there in multithreaded processes, so a valid
+ * attribute is rejected at random. Returns nullptr with `error` set on failure.
+ */
+SpecHandle parse_mjcf(const std::string& file, const std::string& xml, std::string& error);
+
+struct SceneEntity
+{
+  std::string name;
+  std::string file;           ///< MJCF path; used when `xml` is empty
+  std::string xml;            ///< MJCF content (SpawnEntity resource_string); asset paths resolve from `file`'s dir
+  SpecHandle spec;            ///< pre-parsed MJCF (parse_mjcf); when set, `file` and `xml` are not read again
+  std::array<double, 3> pos{ { 0.0, 0.0, 0.0 } };
+  std::array<double, 4> quat{ { 1.0, 0.0, 0.0, 0.0 } };  ///< w x y z
+  std::string keyframe{ "home" };                    ///< applied at spawn when the MJCF has it
+};
+
+struct SceneOptions
+{
+  /// Integrator for the whole scene ("" = the world's own): euler | rk4 | implicit | implicitfast
+  std::string integrator;
+};
+
+/// "<entity name>/": the prefix of every element of an entity in the scene.
+std::string entity_prefix(const std::string& entity_name);
+
+/**
+ * @brief Compile the world MJCF with the entities attached at their poses.
+ *
+ * The scene is rebuilt from the files every time instead of editing one long-lived mjSpec: deleting attached
+ * subtrees with mjs_delete corrupted the spec (MuJoCo 3.12), and mj_recompile left mjData kinematics stale.
+ *
+ * @return The new model (caller owns it), or nullptr with `error` set.
+ */
+mjModel* build_scene(const std::string& world_file, const std::vector<SceneEntity>& entities,
+                     const SceneOptions& options, std::string& error);
+
+/// As above, from a pre-parsed world (parse_mjcf).
+mjModel* build_scene(const SpecHandle& world, const std::vector<SceneEntity>& entities, const SceneOptions& options,
+                     std::string& error);
+
+/**
+ * @brief New data for `new_model` carrying the state of (`old_model`, `old_data`) by name.
+ *
+ * Copies time, joint positions and velocities (joints matched by name, unnamed ones by body name and index),
+ * actuator controls and activations, and mocap poses; elements without a match keep the new model's defaults.
+ * A null `old_data` gives fresh data. Runs mj_forward. The caller owns the result.
+ */
+mjData* carry_state(const mjModel* old_model, const mjData* old_data, const mjModel* new_model);
+
+/**
+ * @brief Apply the entity's own keyframe (`entity.keyframe` in its MJCF) to its joints and position actuators.
+ *
+ * Hinge and slide joints take the keyframe position; actuators take the keyframe position of the joint they drive,
+ * so position actuators hold the pose. Free and ball joints keep their spawn pose. Runs mj_forward.
+ *
+ * @return false with `error` set when the MJCF cannot be loaded; true (and nothing changes) when it has no such key.
+ */
+bool apply_entity_keyframe(const SceneEntity& entity, const mjModel* model, mjData* data, std::string& error);
+
+/// Body id of the entity's root body (the first body of its MJCF), or -1.
+int entity_root_body(const mjModel* model, const std::string& entity_name);
+
+}  // namespace mujoco_ros2_control

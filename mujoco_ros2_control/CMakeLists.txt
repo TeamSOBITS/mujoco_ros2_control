@@ -22,6 +22,7 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(realtime_tools REQUIRED)
 find_package(rosgraph_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(simulation_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(mujoco_ros2_control_msgs REQUIRED)
 find_package(mujoco_ros2_control_plugins REQUIRED)
@@ -59,6 +60,7 @@ endif()
 add_library(mujoco_ros2_control SHARED
     src/mujoco_simulation.cpp
     src/mujoco_system_interface.cpp
+    src/scene_builder.cpp
 )
 set_compiler_options()
 export_windows_symbols()
@@ -142,6 +144,22 @@ target_link_libraries(ros2_control_node PUBLIC
 )
 install(
   TARGETS ros2_control_node
+  RUNTIME DESTINATION lib/${PROJECT_NAME}
+)
+
+# World host that spawns / deletes robots at run time (simulation_interfaces)
+add_executable(mujoco_sim_server src/mujoco_sim_server.cpp)
+target_link_libraries(mujoco_sim_server PUBLIC
+  mujoco_ros2_control
+  rclcpp::rclcpp
+  ament_index_cpp::ament_index_cpp
+  ${rosgraph_msgs_TARGETS}
+  ${simulation_interfaces_TARGETS}
+)
+# libmujoco lives in mujoco_vendor's opt/ directory: keep the linked library directories in the install rpath
+set_target_properties(mujoco_sim_server PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+install(
+  TARGETS mujoco_sim_server
   RUNTIME DESTINATION lib/${PROJECT_NAME}
 )
 

@@ -1,0 +1,457 @@
+/**
+ * Copyright (c) 2026, the mujoco_ros2_control authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// MuJoCo world host: runs a world MJCF and spawns / deletes robots in it at run time (simulation_interfaces),
+// so a world can be started first and robots added later, as in Gazebo and Isaac Sim.
+//
+//   ros2 run mujoco_ros2_control mujoco_sim_server --ros-args -p world:=<world.xml> [-p integrator:=implicitfast]
+//       [-p real_time_factor:=1.0]
+//
+// Services (under the node name): spawn_entity, delete_entity, get_entities, get_entity_state,
+// get_simulator_features. Publishes /clock. Spawned entities are named "<name>/<element>" in the scene.
+
+#include <malloc.h>
+
+#include <atomic>
+#include <cmath>
+#include <chrono>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <regex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rosgraph_msgs/msg/clock.hpp>
+#include <simulation_interfaces/msg/simulator_features.hpp>
+#include <simulation_interfaces/srv/delete_entity.hpp>
+#include <simulation_interfaces/srv/get_entities.hpp>
+#include <simulation_interfaces/srv/get_entity_state.hpp>
+#include <simulation_interfaces/srv/get_simulator_features.hpp>
+#include <simulation_interfaces/srv/spawn_entity.hpp>
+
+#include "mujoco_ros2_control/scene_builder.hpp"
+
+namespace mujoco_ros2_control
+{
+
+namespace si = simulation_interfaces;
+using si::msg::Result;
+
+class MujocoSimServer : public rclcpp::Node
+{
+public:
+  explicit MujocoSimServer(const rclcpp::NodeOptions& options = rclcpp::NodeOptions())
+    : rclcpp::Node("mujoco_sim_server", options)
+  {
+    world_ = declare_parameter<std::string>("world", "");
+    options_.integrator = declare_parameter<std::string>("integrator", "");
+    real_time_factor_ = declare_parameter<double>("real_time_factor", 1.0);
+    if (world_.empty())
+    {
+      throw std::runtime_error("parameter 'world' (MJCF path) is required");
+    }
+    std::string error;
+    world_spec_ = parse_mjcf(world_, "", error);
+    model_ = world_spec_ ? build_scene(world_spec_, {}, options_, error) : nullptr;
+    if (!model_)
+    {
+      throw std::runtime_error(error);
+    }
+    data_ = carry_state(nullptr, nullptr, model_);
+    RCLCPP_INFO(get_logger(), "World '%s' loaded: %d bodies, timestep %.4f s", world_.c_str(),
+                static_cast<int>(model_->nbody), model_->opt.timestep);
+
+    clock_pub_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::ClockQoS());
+    services_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    using namespace std::placeholders;
+    spawn_srv_ = create_service<si::srv::SpawnEntity>("~/spawn_entity", std::bind(&MujocoSimServer::spawn, this, _1, _2),
+                                                     rclcpp::ServicesQoS(), services_);
+    delete_srv_ = create_service<si::srv::DeleteEntity>(
+        "~/delete_entity", std::bind(&MujocoSimServer::remove, this, _1, _2), rclcpp::ServicesQoS(), services_);
+    entities_srv_ = create_service<si::srv::GetEntities>(
+        "~/get_entities", std::bind(&MujocoSimServer::get_entities, this, _1, _2), rclcpp::ServicesQoS(), services_);
+    state_srv_ = create_service<si::srv::GetEntityState>(
+        "~/get_entity_state", std::bind(&MujocoSimServer::get_entity_state, this, _1, _2), rclcpp::ServicesQoS(),
+        services_);
+    features_srv_ = create_service<si::srv::GetSimulatorFeatures>(
+        "~/get_simulator_features", std::bind(&MujocoSimServer::get_features, this, _1, _2), rclcpp::ServicesQoS(),
+        services_);
+    physics_ = std::thread(&MujocoSimServer::physics_loop, this);
+  }
+
+  ~MujocoSimServer() override
+  {
+    stop_ = true;
+    if (physics_.joinable())
+    {
+      physics_.join();
+    }
+    mj_deleteData(data_);
+    mj_deleteModel(model_);
+  }
+
+private:
+  struct Entity
+  {
+    SceneEntity scene;
+    std::string ns;
+  };
+
+  // Steps in real time (times real_time_factor); publishes /clock after each step
+  void physics_loop()
+  {
+    using clock = std::chrono::steady_clock;
+    reset_pacing_ = true;
+    clock::time_point wall_ref;
+    double sim_ref = 0.0;
+    while (!stop_ && rclcpp::ok())
+    {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = clock::now();
+        if (reset_pacing_)
+        {
+          wall_ref = now;
+          sim_ref = data_->time;
+          reset_pacing_ = false;
+        }
+        const double target = sim_ref + std::chrono::duration<double>(now - wall_ref).count() * real_time_factor_;
+        // More than 0.1 s behind (a slow step, a debugger): drop the backlog instead of racing to catch up
+        if (target - data_->time > 0.1)
+        {
+          wall_ref = now;
+          sim_ref = data_->time;
+        }
+        int steps = 0;
+        while (data_->time < target && steps < 50)
+        {
+          mj_step(model_, data_);
+          ++steps;
+          publish_clock();
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  }
+
+  void publish_clock()
+  {
+    rosgraph_msgs::msg::Clock msg;
+    msg.clock = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
+    clock_pub_->publish(msg);
+  }
+
+  // Swap in a scene with `entities`, carrying the running state; `spawned` start from their own keyframe
+  bool rebuild(const std::vector<Entity>& entities, const Entity* spawned, std::string& error)
+  {
+    std::vector<SceneEntity> scene;
+    for (const auto& e : entities)
+    {
+      scene.push_back(e.scene);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    mjModel* model = build_scene(world_spec_, scene, options_, error);  // the slow part, outside the sim lock
+    if (!model)
+    {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    mjData* data = carry_state(model_, data_, model);
+    if (!data)
+    {
+      mj_deleteModel(model);
+      error = "could not allocate data";
+      return false;
+    }
+    if (spawned && !apply_entity_keyframe(spawned->scene, model, data, error))
+    {
+      mj_deleteData(data);
+      mj_deleteModel(model);
+      return false;
+    }
+    mj_deleteData(data_);
+    mj_deleteModel(model_);
+    model_ = model;
+    data_ = data;
+    entities_ = entities;
+    reset_pacing_ = true;  // the sim paused while compiling: continue from here instead of catching up
+    RCLCPP_INFO(get_logger(), "Scene rebuilt in %.0f ms: %zu entities, nq=%d nu=%d",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                entities.size(), static_cast<int>(model_->nq), static_cast<int>(model_->nu));
+    return true;
+  }
+
+  // file path, file://path or package://<pkg>/path -> absolute path ("" with error when unresolved)
+  static std::string resolve_uri(const std::string& uri, std::string& error)
+  {
+    if (uri.rfind("file://", 0) == 0)
+    {
+      return uri.substr(7);
+    }
+    if (uri.rfind("package://", 0) == 0)
+    {
+      const auto rest = uri.substr(10);
+      const auto slash = rest.find('/');
+      try
+      {
+        return ament_index_cpp::get_package_share_directory(rest.substr(0, slash)) +
+               (slash == std::string::npos ? "" : rest.substr(slash));
+      }
+      catch (const std::exception& e)
+      {
+        error = e.what();
+        return "";
+      }
+    }
+    if (uri.find("://") != std::string::npos)
+    {
+      error = "unsupported uri scheme: " + uri;
+      return "";
+    }
+    return uri;
+  }
+
+  bool exists(const std::string& name) const
+  {
+    for (const auto& e : entities_)
+    {
+      if (e.scene.name == name)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void spawn(const std::shared_ptr<si::srv::SpawnEntity::Request> req, std::shared_ptr<si::srv::SpawnEntity::Response> res)
+  {
+    std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
+    auto fail = [&](uint8_t code, const std::string& msg) {
+      res->result.result = code;
+      res->result.error_message = msg;
+      RCLCPP_ERROR(get_logger(), "spawn '%s': %s", req->name.c_str(), msg.c_str());
+    };
+    if (req->uri.empty() && req->resource_string.empty())
+    {
+      return fail(si::srv::SpawnEntity::Response::NO_RESOURCE, "uri and resource_string are both empty");
+    }
+    std::string name = req->name;
+    if (name.empty() || name.find('/') != std::string::npos)
+    {
+      return fail(si::srv::SpawnEntity::Response::NAME_INVALID, "name must be non-empty and contain no '/'");
+    }
+    if (exists(name))
+    {
+      if (!req->allow_renaming)
+      {
+        return fail(si::srv::SpawnEntity::Response::NAME_NOT_UNIQUE, "an entity named '" + name + "' exists");
+      }
+      int n = 1;
+      while (exists(name + "_" + std::to_string(n)))
+      {
+        ++n;
+      }
+      name += "_" + std::to_string(n);
+    }
+    const auto& frame = req->initial_pose.header.frame_id;
+    if (!frame.empty() && frame != "world")
+    {
+      return fail(si::srv::SpawnEntity::Response::INVALID_POSE, "initial_pose must be in 'world' (got '" + frame + "')");
+    }
+    const auto& p = req->initial_pose.pose;
+    const double qn = std::sqrt(p.orientation.w * p.orientation.w + p.orientation.x * p.orientation.x +
+                                p.orientation.y * p.orientation.y + p.orientation.z * p.orientation.z);
+    Entity entity;
+    entity.scene.name = name;
+    entity.scene.pos = { { p.position.x, p.position.y, p.position.z } };
+    entity.scene.quat = qn < 1e-9 ? std::array<double, 4>{ { 1.0, 0.0, 0.0, 0.0 } } :
+                                    std::array<double, 4>{ { p.orientation.w / qn, p.orientation.x / qn,
+                                                             p.orientation.y / qn, p.orientation.z / qn } };
+    std::string error;
+    if (!req->uri.empty())
+    {
+      entity.scene.file = resolve_uri(req->uri, error);
+      if (entity.scene.file.empty())
+      {
+        return fail(si::srv::SpawnEntity::Response::UNSUPPORTED_FORMAT, error);
+      }
+    }
+    entity.scene.xml = req->resource_string;
+    // Parsed once here; rebuilds copy the parsed spec instead of reading the file again
+    entity.scene.spec = parse_mjcf(entity.scene.file, entity.scene.xml, error);
+    if (!entity.scene.spec)
+    {
+      return fail(si::srv::SpawnEntity::Response::RESOURCE_PARSE_ERROR, error);
+    }
+    entity.ns = req->entity_namespace.empty() ? "/" + name : req->entity_namespace;
+
+    auto entities = entities_;
+    entities.push_back(entity);
+    if (!rebuild(entities, &entities.back(), error))
+    {
+      return fail(si::srv::SpawnEntity::Response::RESOURCE_PARSE_ERROR, error);
+    }
+    res->result.result = Result::RESULT_OK;
+    res->entity_name = name;
+    RCLCPP_INFO(get_logger(), "Spawned '%s' at (%.3f %.3f %.3f)", name.c_str(), p.position.x, p.position.y,
+                p.position.z);
+  }
+
+  void remove(const std::shared_ptr<si::srv::DeleteEntity::Request> req,
+              std::shared_ptr<si::srv::DeleteEntity::Response> res)
+  {
+    std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
+    std::vector<Entity> entities;
+    for (const auto& e : entities_)
+    {
+      if (e.scene.name != req->entity)
+      {
+        entities.push_back(e);
+      }
+    }
+    if (entities.size() == entities_.size())
+    {
+      res->result.result = Result::RESULT_NOT_FOUND;
+      res->result.error_message = "no entity '" + req->entity + "'";
+      return;
+    }
+    std::string error;
+    if (!rebuild(entities, nullptr, error))
+    {
+      res->result.result = Result::RESULT_OPERATION_FAILED;
+      res->result.error_message = error;
+      return;
+    }
+    res->result.result = Result::RESULT_OK;
+    RCLCPP_INFO(get_logger(), "Deleted '%s'", req->entity.c_str());
+  }
+
+  void get_entities(const std::shared_ptr<si::srv::GetEntities::Request> req,
+                    std::shared_ptr<si::srv::GetEntities::Response> res)
+  {
+    std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
+    try
+    {
+      const std::regex filter(req->filters.filter.empty() ? ".*" : req->filters.filter);
+      for (const auto& e : entities_)
+      {
+        if (std::regex_search(e.scene.name, filter))
+        {
+          res->entities.push_back(e.scene.name);
+        }
+      }
+      res->result.result = Result::RESULT_OK;
+    }
+    catch (const std::regex_error& e)
+    {
+      res->result.result = Result::RESULT_OPERATION_FAILED;
+      res->result.error_message = std::string("bad filter: ") + e.what();
+    }
+  }
+
+  void get_entity_state(const std::shared_ptr<si::srv::GetEntityState::Request> req,
+                        std::shared_ptr<si::srv::GetEntityState::Response> res)
+  {
+    std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int body = exists(req->entity) ? entity_root_body(model_, req->entity) : -1;
+    if (body < 0)
+    {
+      res->result.result = Result::RESULT_NOT_FOUND;
+      res->result.error_message = "no entity '" + req->entity + "'";
+      return;
+    }
+    auto& s = res->state;
+    s.header.frame_id = "world";
+    s.header.stamp = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
+    s.pose.position.x = data_->xpos[3 * body];
+    s.pose.position.y = data_->xpos[3 * body + 1];
+    s.pose.position.z = data_->xpos[3 * body + 2];
+    s.pose.orientation.w = data_->xquat[4 * body];
+    s.pose.orientation.x = data_->xquat[4 * body + 1];
+    s.pose.orientation.y = data_->xquat[4 * body + 2];
+    s.pose.orientation.z = data_->xquat[4 * body + 3];
+    mjtNum vel[6];  // angular, linear; world frame
+    mj_objectVelocity(model_, data_, mjOBJ_BODY, body, vel, 0);
+    s.twist.angular.x = vel[0];
+    s.twist.angular.y = vel[1];
+    s.twist.angular.z = vel[2];
+    s.twist.linear.x = vel[3];
+    s.twist.linear.y = vel[4];
+    s.twist.linear.z = vel[5];
+    res->result.result = Result::RESULT_OK;
+  }
+
+  void get_features(const std::shared_ptr<si::srv::GetSimulatorFeatures::Request>,
+                    std::shared_ptr<si::srv::GetSimulatorFeatures::Response> res)
+  {
+    using F = si::msg::SimulatorFeatures;
+    res->features.features = { F::SPAWNING, F::DELETING, F::SPAWNING_RESOURCE_STRING, F::ENTITY_STATE_GETTING };
+    res->features.spawn_formats = { "mjcf" };
+    res->features.custom_info = "mujoco_sim_server: spawned entities are named <name>/<element> in the scene";
+  }
+
+  std::string world_;
+  SpecHandle world_spec_;
+  SceneOptions options_;
+  double real_time_factor_{ 1.0 };
+
+  std::mutex mutex_;          // model_, data_ (physics thread and service callbacks)
+  std::mutex rebuild_mutex_;  // entities_ and one rebuild at a time
+  mjModel* model_{ nullptr };
+  mjData* data_{ nullptr };
+  std::vector<Entity> entities_;
+  bool reset_pacing_{ true };
+
+  std::atomic<bool> stop_{ false };
+  std::thread physics_;
+  rclcpp::Publisher<rosgraph_msgs::msg::Clock>::SharedPtr clock_pub_;
+  rclcpp::CallbackGroup::SharedPtr services_;
+  rclcpp::Service<si::srv::SpawnEntity>::SharedPtr spawn_srv_;
+  rclcpp::Service<si::srv::DeleteEntity>::SharedPtr delete_srv_;
+  rclcpp::Service<si::srv::GetEntities>::SharedPtr entities_srv_;
+  rclcpp::Service<si::srv::GetEntityState>::SharedPtr state_srv_;
+  rclcpp::Service<si::srv::GetSimulatorFeatures>::SharedPtr features_srv_;
+};
+
+}  // namespace mujoco_ros2_control
+
+int main(int argc, char** argv)
+{
+  // One malloc arena: per-thread arenas can leave errno set after successful allocations, which MuJoCo's
+  // XML number parser (3.12) reads as a parse error (see parse_mjcf)
+  mallopt(M_ARENA_MAX, 1);
+  rclcpp::init(argc, argv);
+  int rc = 0;
+  try
+  {
+    auto node = std::make_shared<mujoco_ros2_control::MujocoSimServer>();
+    rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+    executor.add_node(node);
+    executor.spin();
+  }
+  catch (const std::exception& e)
+  {
+    RCLCPP_FATAL(rclcpp::get_logger("mujoco_sim_server"), "%s", e.what());
+    rc = 1;
+  }
+  rclcpp::shutdown();
+  return rc;
+}

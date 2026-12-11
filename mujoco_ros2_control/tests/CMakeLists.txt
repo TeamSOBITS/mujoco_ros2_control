@@ -15,6 +15,11 @@ target_link_libraries(test_mujoco_system_interface
   hardware_interface::hardware_interface
 )
 
+ament_add_gtest(test_scene_builder test_scene_builder.cpp)
+target_link_libraries(test_scene_builder
+  mujoco_ros2_control
+)
+
 ament_add_gtest(test_plugin test_plugin.cpp)
 target_link_libraries(test_plugin
   mujoco_ros2_control
