@@ -21,10 +21,10 @@
 //       [-p real_time_factor:=1.0]
 //
 // Services (under the node name): spawn_entity, delete_entity, get_entities, get_entity_state, set_entity_state,
-// reset_simulation, get_simulator_features. Publishes /clock. Spawned entities are named "<name>/<element>" in the
-// scene. The world's own free bodies (children of the world with a free joint) are entities too, by body name;
-// deleting one, or a fixed top-level body (furniture), leaves it out of the scene until a reset with SCOPE_SPAWNED.
-// Entity names may start with '/' (ignored).
+// reset_simulation, set_simulation_state / get_simulation_state (pause, play), get_simulator_features. Publishes
+// /clock. Spawned entities are named "<name>/<element>" in the scene. The world's own free bodies (children of the
+// world with a free joint) are entities too, by body name; deleting one, or a fixed top-level body (furniture),
+// leaves it out of the scene until a reset with SCOPE_SPAWNED. Entity names may start with '/' (ignored).
 //
 // Joint exchange per entity (MujocoRemoteSystem is the ros2_control side), names without the entity prefix:
 //   ~/<entity>/joint_states    sensor_msgs/JointState, every physics step, sim-time stamp
@@ -68,6 +68,8 @@
 #include <simulation_interfaces/srv/get_entities.hpp>
 #include <simulation_interfaces/srv/get_entity_state.hpp>
 #include <simulation_interfaces/srv/get_simulator_features.hpp>
+#include <simulation_interfaces/srv/get_simulation_state.hpp>
+#include <simulation_interfaces/srv/set_simulation_state.hpp>
 #include <simulation_interfaces/srv/reset_simulation.hpp>
 #include <simulation_interfaces/srv/set_entity_state.hpp>
 #include <simulation_interfaces/srv/spawn_entity.hpp>
@@ -126,6 +128,12 @@ public:
     reset_srv_ = create_service<si::srv::ResetSimulation>(
         "~/reset_simulation", std::bind(&MujocoSimServer::reset_simulation, this, _1, _2), rclcpp::ServicesQoS(),
         services_);
+    sim_state_srv_ = create_service<si::srv::SetSimulationState>(
+        "~/set_simulation_state", std::bind(&MujocoSimServer::set_simulation_state, this, _1, _2),
+        rclcpp::ServicesQoS(), services_);
+    get_sim_state_srv_ = create_service<si::srv::GetSimulationState>(
+        "~/get_simulation_state", std::bind(&MujocoSimServer::get_simulation_state, this, _1, _2),
+        rclcpp::ServicesQoS(), services_);
     features_srv_ = create_service<si::srv::GetSimulatorFeatures>(
         "~/get_simulator_features", std::bind(&MujocoSimServer::get_features, this, _1, _2), rclcpp::ServicesQoS(),
         services_);
@@ -198,7 +206,11 @@ private:
       {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto now = clock::now();
-        if (reset_pacing_)
+        if (paused_)
+        {
+          reset_pacing_ = true;  // playing again starts its real-time reference anew
+        }
+        else if (reset_pacing_)
         {
           wall_ref = now;
           sim_ref = data_->time;
@@ -212,7 +224,7 @@ private:
           sim_ref = data_->time;
         }
         int steps = 0;
-        while (data_->time < target && steps < 50)
+        while (!paused_ && data_->time < target && steps < 50)
         {
           mj_step(model_, data_);
           ++steps;
@@ -1001,6 +1013,33 @@ private:
     RCLCPP_INFO(get_logger(), "Reset (scope %u): %zu entities", static_cast<unsigned>(scope), entities_.size());
   }
 
+  // Pause / play (STATE_PAUSED / STATE_PLAYING): no step after the answer to a pause (the physics loop steps under
+  // mutex_), so a client can read and render a frozen state; joint states and /clock stop with it.
+  void set_simulation_state(const std::shared_ptr<si::srv::SetSimulationState::Request> req,
+                            std::shared_ptr<si::srv::SetSimulationState::Response> res)
+  {
+    using S = si::msg::SimulationState;
+    const auto state = req->state.state;
+    if (state != S::STATE_PAUSED && state != S::STATE_PLAYING)
+    {
+      res->result.result = Result::RESULT_FEATURE_UNSUPPORTED;
+      res->result.error_message = "only STATE_PAUSED and STATE_PLAYING are supported";
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    paused_ = state == S::STATE_PAUSED;
+    res->result.result = Result::RESULT_OK;
+  }
+
+  void get_simulation_state(const std::shared_ptr<si::srv::GetSimulationState::Request>,
+                            std::shared_ptr<si::srv::GetSimulationState::Response> res)
+  {
+    using S = si::msg::SimulationState;
+    std::lock_guard<std::mutex> lock(mutex_);
+    res->state.state = paused_ ? S::STATE_PAUSED : S::STATE_PLAYING;
+    res->result.result = Result::RESULT_OK;
+  }
+
   void get_features(const std::shared_ptr<si::srv::GetSimulatorFeatures::Request>,
                     std::shared_ptr<si::srv::GetSimulatorFeatures::Response> res)
   {
@@ -1013,7 +1052,10 @@ private:
                                F::SIMULATION_RESET,
                                F::SIMULATION_RESET_TIME,
                                F::SIMULATION_RESET_STATE,
-                               F::SIMULATION_RESET_SPAWNED };
+                               F::SIMULATION_RESET_SPAWNED,
+                               F::SIMULATION_STATE_GETTING,
+                               F::SIMULATION_STATE_SETTING,
+                               F::SIMULATION_STATE_PAUSE };
     res->features.spawn_formats = { "mjcf" };
     res->features.custom_info = "mujoco_sim_server: spawned entities are named <name>/<element> in the scene";
   }
@@ -1040,6 +1082,7 @@ private:
   std::set<std::string> removed_;  // deleted world objects
   std::map<std::string, EntityIo> io_;
   bool reset_pacing_{ true };
+  bool paused_{ false };  // set_simulation_state (mutex_ held)
 
   std::atomic<bool> stop_{ false };
   std::thread physics_;
@@ -1051,6 +1094,8 @@ private:
   rclcpp::Service<si::srv::GetEntityState>::SharedPtr state_srv_;
   rclcpp::Service<si::srv::SetEntityState>::SharedPtr set_state_srv_;
   rclcpp::Service<si::srv::ResetSimulation>::SharedPtr reset_srv_;
+  rclcpp::Service<si::srv::SetSimulationState>::SharedPtr sim_state_srv_;
+  rclcpp::Service<si::srv::GetSimulationState>::SharedPtr get_sim_state_srv_;
   rclcpp::Service<si::srv::GetSimulatorFeatures>::SharedPtr features_srv_;
 };
 
