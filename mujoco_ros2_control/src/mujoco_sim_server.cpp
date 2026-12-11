@@ -27,6 +27,12 @@
 //   ~/<entity>/joint_states    sensor_msgs/JointState, every physics step, sim-time stamp
 //                              (position, velocity, effort = actuator force on the joint)
 //   ~/<entity>/joint_commands  sensor_msgs/JointState (name + position): ctrl of the joint's position actuators
+//
+// Cameras of spawned entities are rendered by mujoco_ros2_control_plugins/CameraPlugin at camera_rate Hz (0: off):
+// <ns>/<cam>/color/image_raw, <ns>/<cam>/color/camera_info, <ns>/<cam>/depth/image_float with frame
+// <cam>_optical_frame, ns = SpawnEntity entity_namespace (default /<name>). Override per camera before spawning with
+// the parameters mujoco_plugins.cameras.<entity>/<cam>.{frame_name,image_topic,info_topic,depth_topic,policy}.
+// World cameras stay off unless their policy is set. The renderer restarts with every rebuild (a short gap).
 
 #include <malloc.h>
 
@@ -42,6 +48,7 @@
 #include <vector>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
+#include <pluginlib/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rosgraph_msgs/msg/clock.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -53,6 +60,7 @@
 #include <simulation_interfaces/srv/spawn_entity.hpp>
 
 #include "mujoco_ros2_control/scene_builder.hpp"
+#include "mujoco_ros2_control_plugins/mujoco_ros2_control_plugins_base.hpp"
 
 namespace mujoco_ros2_control
 {
@@ -69,6 +77,7 @@ public:
     world_ = declare_parameter<std::string>("world", "");
     options_.integrator = declare_parameter<std::string>("integrator", "");
     real_time_factor_ = declare_parameter<double>("real_time_factor", 1.0);
+    camera_rate_ = declare_parameter<double>("camera_rate", 30.0);
     if (world_.empty())
     {
       throw std::runtime_error("parameter 'world' (MJCF path) is required");
@@ -99,6 +108,13 @@ public:
     features_srv_ = create_service<si::srv::GetSimulatorFeatures>(
         "~/get_simulator_features", std::bind(&MujocoSimServer::get_features, this, _1, _2), rclcpp::ServicesQoS(),
         services_);
+    if (camera_rate_ > 0.0)
+    {
+      camera_node_ = create_sub_node("cameras");
+      set_parameter(rclcpp::Parameter("mujoco_plugins.cameras.camera_publish_rate", camera_rate_));
+      camera_loader_ = std::make_unique<CameraLoader>("mujoco_ros2_control_plugins",
+                                                      "mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase");
+    }
     physics_ = std::thread(&MujocoSimServer::physics_loop, this);
   }
 
@@ -108,6 +124,11 @@ public:
     if (physics_.joinable())
     {
       physics_.join();
+    }
+    if (camera_)
+    {
+      camera_->cleanup();
+      camera_.reset();
     }
     mj_deleteData(data_);
     mj_deleteModel(model_);
@@ -162,6 +183,10 @@ private:
           ++steps;
           publish_clock();
           publish_joint_states();
+          if (camera_)
+          {
+            camera_->update_write(model_, data_);
+          }
         }
       }
       std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -214,6 +239,67 @@ private:
     }
   }
 
+  // Parameter defaults for the cameras of the current model (call with mutex_ held); values set before stay
+  void declare_camera_defaults()
+  {
+    const std::string prefix = "mujoco_plugins.cameras.";
+    const auto set_default = [this](const std::string& name, const std::string& value) {
+      if (!has_parameter(name))
+      {
+        set_parameter(rclcpp::Parameter(name, value));
+      }
+    };
+    for (int c = 0; c < model_->ncam; c++)
+    {
+      const std::string cam = mj_id2name(model_, mjOBJ_CAMERA, c) ? mj_id2name(model_, mjOBJ_CAMERA, c) : "";
+      const auto slash = cam.find('/');
+      const Entity* entity = nullptr;
+      for (const auto& e : entities_)
+      {
+        entity = (slash != std::string::npos && cam.substr(0, slash) == e.scene.name) ? &e : entity;
+      }
+      const std::string p = prefix + cam + ".";
+      if (!entity)
+      {
+        set_default(p + "policy", "disabled");  // a world camera
+        continue;
+      }
+      const std::string local = cam.substr(slash + 1);
+      const std::string base = (entity->ns == "/" ? "" : entity->ns) + "/" + local;
+      set_default(p + "policy", "streaming");
+      set_default(p + "frame_name", local + "_optical_frame");
+      set_default(p + "image_topic", base + "/color/image_raw");
+      set_default(p + "info_topic", base + "/color/camera_info");
+      set_default(p + "depth_topic", base + "/depth/image_float");
+    }
+  }
+
+  // A renderer for the current model; the previous one is returned for cleanup outside the lock (mutex_ held)
+  std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> restart_cameras()
+  {
+    auto old = std::move(camera_);
+    if (!camera_loader_)
+    {
+      return old;
+    }
+    declare_camera_defaults();
+    try
+    {
+      camera_ = camera_loader_->createSharedInstance("mujoco_ros2_control_plugins/CameraPlugin");
+      if (!camera_->init(camera_node_, model_, data_))
+      {
+        RCLCPP_ERROR(get_logger(), "Camera plugin failed to start: no camera images");
+        camera_.reset();
+      }
+    }
+    catch (const std::exception& e)
+    {
+      RCLCPP_ERROR(get_logger(), "Camera plugin: %s", e.what());
+      camera_.reset();
+    }
+    return old;
+  }
+
   // Match io_ to entities_ and re-resolve joint addresses in the current model (call with mutex_ held)
   void update_io()
   {
@@ -263,6 +349,23 @@ private:
     {
       return false;
     }
+    // The old renderer is stopped after the lock is released (it joins its render thread), and only then the old
+    // model and data it renders from are freed
+    struct Retired
+    {
+      std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> camera;
+      mjModel* model{ nullptr };
+      mjData* data{ nullptr };
+      ~Retired()
+      {
+        if (camera)
+        {
+          camera->cleanup();
+        }
+        mj_deleteData(data);
+        mj_deleteModel(model);
+      }
+    } retired;
     std::lock_guard<std::mutex> lock(mutex_);
     mjData* data = carry_state(model_, data_, model);
     if (!data)
@@ -277,12 +380,13 @@ private:
       mj_deleteModel(model);
       return false;
     }
-    mj_deleteData(data_);
-    mj_deleteModel(model_);
+    retired.model = model_;
+    retired.data = data_;
     model_ = model;
     data_ = data;
     entities_ = entities;
     update_io();
+    retired.camera = restart_cameras();
     reset_pacing_ = true;
     RCLCPP_INFO(get_logger(), "Scene rebuilt in %.0f ms: %zu entities, nq=%d nu=%d",
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
@@ -505,6 +609,12 @@ private:
   SpecHandle world_spec_;
   SceneOptions options_;
   double real_time_factor_{ 1.0 };
+  double camera_rate_{ 30.0 };
+
+  using CameraLoader = pluginlib::ClassLoader<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase>;
+  std::unique_ptr<CameraLoader> camera_loader_;  // before camera_: the plugin library outlives the instance
+  rclcpp::Node::SharedPtr camera_node_;
+  std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> camera_;
 
   std::mutex mutex_;          // model_, data_ (physics thread and service callbacks)
   std::mutex rebuild_mutex_;  // entities_ and one rebuild at a time
@@ -536,7 +646,9 @@ int main(int argc, char** argv)
   int rc = 0;
   try
   {
-    auto node = std::make_shared<mujoco_ros2_control::MujocoSimServer>();
+    // Undeclared parameters: camera settings can be set for an entity before it is spawned
+    auto node = std::make_shared<mujoco_ros2_control::MujocoSimServer>(
+        rclcpp::NodeOptions().allow_undeclared_parameters(true));
     rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
     executor.add_node(node);
     executor.spin();
