@@ -135,12 +135,21 @@ struct EntityJoint
   int qposadr{ -1 };
   int dofadr{ -1 };
   std::vector<int> position_actuators;  ///< actuators that track a position of this joint
+  std::vector<int> velocity_actuators;  ///< actuators that track a velocity of this joint
 };
+
+/// Registers the MuJoCo plugin libraries (MUJOCO_PLUGIN_PATH, the mujoco_plugins ament resources, the stock
+/// plugin directory) once per process; MJCF that uses a plugin (e.g. mujoco.plugin.lidar) needs it before parsing.
+/// Defined with the plugin loader in mujoco_simulation.cpp.
+void load_mujoco_plugin_libraries();
 
 /// The entity's hinge and slide joints in model order.
 std::vector<EntityJoint> entity_joints(const mjModel* model, const std::string& entity_name);
 
 /// True for a joint actuator with a position-like affine bias (MJCF <position>, or <general> set up as one).
 bool is_position_actuator(const mjModel* model, int actuator);
+
+/// True for a joint actuator with a velocity-only affine bias (MJCF <velocity>, or <general> set up as one).
+bool is_velocity_actuator(const mjModel* model, int actuator);
 
 }  // namespace mujoco_ros2_control

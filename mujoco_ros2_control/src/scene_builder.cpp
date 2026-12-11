@@ -459,6 +459,17 @@ bool is_position_actuator(const mjModel* model, int actuator)
   return type == mjJNT_HINGE || type == mjJNT_SLIDE;
 }
 
+bool is_velocity_actuator(const mjModel* model, int actuator)
+{
+  if (model->actuator_trntype[actuator] != mjTRN_JOINT || model->actuator_biastype[actuator] != mjBIAS_AFFINE ||
+      model->actuator_biasprm[actuator * mjNBIAS + 1] != 0 || model->actuator_biasprm[actuator * mjNBIAS + 2] == 0)
+  {
+    return false;
+  }
+  const int type = model->jnt_type[model->actuator_trnid[2 * actuator]];
+  return type == mjJNT_HINGE || type == mjJNT_SLIDE;
+}
+
 std::vector<EntityJoint> entity_joints(const mjModel* model, const std::string& entity_name)
 {
   const std::string prefix = entity_prefix(entity_name);
@@ -477,10 +488,18 @@ std::vector<EntityJoint> entity_joints(const mjModel* model, const std::string& 
   }
   for (int a = 0; a < model->nu; a++)
   {
-    const auto it = is_position_actuator(model, a) ? by_id.find(model->actuator_trnid[2 * a]) : by_id.end();
-    if (it != by_id.end())
+    const auto it = model->actuator_trntype[a] == mjTRN_JOINT ? by_id.find(model->actuator_trnid[2 * a]) : by_id.end();
+    if (it == by_id.end())
+    {
+      continue;
+    }
+    if (is_position_actuator(model, a))
     {
       joints[it->second].position_actuators.push_back(a);
+    }
+    else if (is_velocity_actuator(model, a))
+    {
+      joints[it->second].velocity_actuators.push_back(a);
     }
   }
   return joints;

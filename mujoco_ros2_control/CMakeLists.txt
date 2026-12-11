@@ -154,6 +154,7 @@ target_link_libraries(mujoco_sim_server PUBLIC
   mujoco_ros2_control
   rclcpp::rclcpp
   ament_index_cpp::ament_index_cpp
+  ${nav_msgs_TARGETS}
   ${rosgraph_msgs_TARGETS}
   ${simulation_interfaces_TARGETS}
 )

@@ -42,7 +42,7 @@ constexpr char kWorld[] = R"(<mujoco model="world">
   </worldbody>
 </mujoco>)";
 
-// Fixed base 0.1 m up, a slide on a position actuator and a hinge on a motor; "home" key sets both
+// Fixed base 0.1 m up, a slide on a position actuator and a hinge on a motor and a velocity actuator; "home" key
 constexpr char kBot[] = R"(<mujoco model="bot">
   <compiler angle="radian"/>
   <worldbody>
@@ -62,9 +62,10 @@ constexpr char kBot[] = R"(<mujoco model="bot">
   <actuator>
     <position name="slide_pos" joint="slide" kp="100" kv="10"/>
     <motor name="hinge_motor" joint="hinge"/>
+    <velocity name="hinge_vel" joint="hinge" kv="1"/>
   </actuator>
   <keyframe>
-    <key name="home" qpos="0.5 0.3" ctrl="0.4 0.2"/>
+    <key name="home" qpos="0.5 0.3" ctrl="0.4 0.2 0"/>
   </keyframe>
 </mujoco>)";
 
@@ -276,7 +277,7 @@ TEST_F(SceneBuilderTest, PreParsedSpecsAreReusedUnchanged)
   }
 }
 
-TEST_F(SceneBuilderTest, EntityJointsListTheRobotsJointsAndPositionActuators)
+TEST_F(SceneBuilderTest, EntityJointsListTheRobotsJointsAndTheirActuators)
 {
   const auto a = bot("a", 0.0, 0.0, 0.0);
   const auto b = bot("b", 1.0, 0.0, 0.0);
@@ -287,8 +288,11 @@ TEST_F(SceneBuilderTest, EntityJointsListTheRobotsJointsAndPositionActuators)
   EXPECT_EQ(joints[0].qposadr, model_->jnt_qposadr[mj_name2id(model_, mjOBJ_JOINT, "b/slide")]);
   ASSERT_EQ(joints[0].position_actuators.size(), 1u);
   EXPECT_STREQ(mj_id2name(model_, mjOBJ_ACTUATOR, joints[0].position_actuators[0]), "b/slide_pos");
+  EXPECT_TRUE(joints[0].velocity_actuators.empty());  // a position actuator's damping is not a velocity target
   EXPECT_EQ(joints[1].name, "hinge");
-  EXPECT_TRUE(joints[1].position_actuators.empty());  // a motor is not a position actuator
+  EXPECT_TRUE(joints[1].position_actuators.empty());  // a motor is neither
+  ASSERT_EQ(joints[1].velocity_actuators.size(), 1u);
+  EXPECT_STREQ(mj_id2name(model_, mjOBJ_ACTUATOR, joints[1].velocity_actuators[0]), "b/hinge_vel");
   EXPECT_TRUE(mujoco_ros2_control::entity_joints(model_, "c").empty());
 }
 

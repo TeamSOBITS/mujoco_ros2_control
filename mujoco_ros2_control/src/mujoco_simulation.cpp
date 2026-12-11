@@ -37,6 +37,7 @@
 #include <new>
 #include <sstream>
 #include <stdexcept>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -308,6 +309,14 @@ static std::vector<std::string> mujocoLibraryPluginDirs()
 }
 
 // scan for libraries in the plugin directory to load additional plugins
+static void scanPluginLibraries();
+
+void load_mujoco_plugin_libraries()
+{
+  static std::once_flag once;
+  std::call_once(once, scanPluginLibraries);
+}
+
 static void scanPluginLibraries()
 {
   // check and print plugins that are linked directly into the executable
@@ -580,7 +589,7 @@ bool MujocoSimulation::initialize(rclcpp::Node::SharedPtr node, const std::strin
 
   // scan for libraries in the plugin directory to load additional plugins
   RCLCPP_INFO(get_logger(), "Scanning plugin libraries...");
-  scanPluginLibraries();
+  load_mujoco_plugin_libraries();
 
   // Retain scope
   mjv_defaultCamera(&cam_);

@@ -28,13 +28,19 @@
 // Joint exchange per entity (MujocoRemoteSystem is the ros2_control side), names without the entity prefix:
 //   ~/<entity>/joint_states    sensor_msgs/JointState, every physics step, sim-time stamp
 //                              (position, velocity, effort = actuator force on the joint)
-//   ~/<entity>/joint_commands  sensor_msgs/JointState (name + position): ctrl of the joint's position actuators
+//   ~/<entity>/joint_commands  sensor_msgs/JointState: position -> ctrl of the joint's position actuators,
+//                              velocity -> its velocity actuators; NaN or a missing array leaves them as they are
+// Ground truth per entity at ground_truth_rate Hz (0: off): <ns>/mujoco/ground_truth nav_msgs/Odometry, frame world,
+// child = the root body (e.g. base_footprint), twist in the child frame (zero for a fixed or mocap root).
 //
 // Cameras of spawned entities are rendered by mujoco_ros2_control_plugins/CameraPlugin at camera_rate Hz (0: off):
 // <ns>/<cam>/color/image_raw, <ns>/<cam>/color/camera_info, <ns>/<cam>/depth/image_float with frame
 // <cam>_optical_frame, ns = SpawnEntity entity_namespace (default /<name>). Override per camera before spawning with
 // the parameters mujoco_plugins.cameras.<entity>/<cam>.{frame_name,image_topic,info_topic,depth_topic,policy}.
 // World cameras stay off unless their policy is set. The renderer restarts with every rebuild (a short gap).
+// Lidars (MJCF mujoco.plugin.lidar sensors) of spawned entities are published by
+// mujoco_ros2_control_plugins/Mujoco3dLidarPlugin: <ns>/<sensor>/scan (2-D) or /points (3-D), frame = the sensor's
+// site; override before spawning with mujoco_plugins.lidars.<entity>/<sensor>.{frame_name,topic}.
 
 #include <malloc.h>
 
@@ -52,6 +58,7 @@
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <pluginlib/class_loader.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rosgraph_msgs/msg/clock.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -83,10 +90,12 @@ public:
     options_.integrator = declare_parameter<std::string>("integrator", "");
     real_time_factor_ = declare_parameter<double>("real_time_factor", 1.0);
     camera_rate_ = declare_parameter<double>("camera_rate", 30.0);
+    ground_truth_rate_ = declare_parameter<double>("ground_truth_rate", 100.0);
     if (world_.empty())
     {
       throw std::runtime_error("parameter 'world' (MJCF path) is required");
     }
+    load_mujoco_plugin_libraries();  // before any MJCF that uses a plugin is parsed
     std::string error;
     world_spec_ = parse_mjcf(world_, "", error);
     model_ = world_spec_ ? build_scene(world_spec_, {}, options_, error) : nullptr;
@@ -119,12 +128,13 @@ public:
     features_srv_ = create_service<si::srv::GetSimulatorFeatures>(
         "~/get_simulator_features", std::bind(&MujocoSimServer::get_features, this, _1, _2), rclcpp::ServicesQoS(),
         services_);
+    plugin_loader_ = std::make_unique<PluginLoader>("mujoco_ros2_control_plugins",
+                                                    "mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase");
+    lidar_node_ = create_sub_node("lidars");
     if (camera_rate_ > 0.0)
     {
       camera_node_ = create_sub_node("cameras");
       set_parameter(rclcpp::Parameter("mujoco_plugins.cameras.camera_publish_rate", camera_rate_));
-      camera_loader_ = std::make_unique<CameraLoader>("mujoco_ros2_control_plugins",
-                                                      "mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase");
     }
     physics_ = std::thread(&MujocoSimServer::physics_loop, this);
   }
@@ -136,10 +146,13 @@ public:
     {
       physics_.join();
     }
-    if (camera_)
+    for (auto* plugin : { &camera_, &lidar_ })
     {
-      camera_->cleanup();
-      camera_.reset();
+      if (*plugin)
+      {
+        (*plugin)->cleanup();
+        plugin->reset();
+      }
     }
     mj_deleteData(data_);
     mj_deleteModel(model_);
@@ -162,6 +175,11 @@ private:
     std::vector<EntityJoint> joints;
     std::map<std::string, size_t> by_name;
     sensor_msgs::msg::JointState msg;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub;
+    int root{ -1 };     // root body
+    int root_dof{ -1 };  // its free joint's first dof, -1 if fixed
+    double next_odom{ 0.0 };
+    nav_msgs::msg::Odometry odom;
   };
 
   // Steps in real time (times real_time_factor); publishes /clock after each step
@@ -196,9 +214,14 @@ private:
           ++steps;
           publish_clock();
           publish_joint_states();
+          publish_ground_truth();
           if (camera_)
           {
             camera_->update_write(model_, data_);
+          }
+          if (lidar_)
+          {
+            lidar_->update_write(model_, data_);
           }
         }
       }
@@ -211,6 +234,49 @@ private:
     rosgraph_msgs::msg::Clock msg;
     msg.clock = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
     clock_pub_->publish(msg);
+  }
+
+  void publish_ground_truth()
+  {
+    if (ground_truth_rate_ <= 0.0)
+    {
+      return;
+    }
+    const auto stamp = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
+    for (auto& [name, io] : io_)
+    {
+      if (!io.odom_pub || io.root < 0 || data_->time < io.next_odom)
+      {
+        continue;
+      }
+      io.next_odom = data_->time + 1.0 / ground_truth_rate_;
+      auto& o = io.odom;
+      o.header.stamp = stamp;
+      const double* p = data_->xpos + 3 * io.root;
+      const double* q = data_->xquat + 4 * io.root;
+      o.pose.pose.position.x = p[0];
+      o.pose.pose.position.y = p[1];
+      o.pose.pose.position.z = p[2];
+      o.pose.pose.orientation.w = q[0];
+      o.pose.pose.orientation.x = q[1];
+      o.pose.pose.orientation.y = q[2];
+      o.pose.pose.orientation.z = q[3];
+      double linear[3] = { 0.0, 0.0, 0.0 };
+      double angular[3] = { 0.0, 0.0, 0.0 };
+      if (io.root_dof >= 0)
+      {
+        // Free joint: linear velocity in the world frame, angular in the body frame
+        mju_mulMatTVec3(linear, data_->xmat + 9 * io.root, data_->qvel + io.root_dof);
+        mju_copy3(angular, data_->qvel + io.root_dof + 3);
+      }
+      o.twist.twist.linear.x = linear[0];
+      o.twist.twist.linear.y = linear[1];
+      o.twist.twist.linear.z = linear[2];
+      o.twist.twist.angular.x = angular[0];
+      o.twist.twist.angular.y = angular[1];
+      o.twist.twist.angular.z = angular[2];
+      io.odom_pub->publish(o);
+    }
   }
 
   void publish_joint_states()
@@ -238,16 +304,28 @@ private:
     {
       return;
     }
-    for (size_t i = 0; i < msg.name.size() && i < msg.position.size(); i++)
+    // NaN (or a missing array) leaves that kind of actuator alone
+    for (size_t i = 0; i < msg.name.size(); i++)
     {
       const auto j = io->second.by_name.find(msg.name[i]);
-      if (j == io->second.by_name.end() || std::isnan(msg.position[i]))
+      if (j == io->second.by_name.end())
       {
         continue;
       }
-      for (const int a : io->second.joints[j->second].position_actuators)
+      const auto& joint = io->second.joints[j->second];
+      if (i < msg.position.size() && !std::isnan(msg.position[i]))
       {
-        data_->ctrl[a] = msg.position[i];
+        for (const int a : joint.position_actuators)
+        {
+          data_->ctrl[a] = msg.position[i];
+        }
+      }
+      if (i < msg.velocity.size() && !std::isnan(msg.velocity[i]))
+      {
+        for (const int a : joint.velocity_actuators)
+        {
+          data_->ctrl[a] = msg.velocity[i];
+        }
       }
     }
   }
@@ -266,11 +344,7 @@ private:
     {
       const std::string cam = mj_id2name(model_, mjOBJ_CAMERA, c) ? mj_id2name(model_, mjOBJ_CAMERA, c) : "";
       const auto slash = cam.find('/');
-      const Entity* entity = nullptr;
-      for (const auto& e : entities_)
-      {
-        entity = (slash != std::string::npos && cam.substr(0, slash) == e.scene.name) ? &e : entity;
-      }
+      const Entity* entity = owner(cam);
       const std::string p = prefix + cam + ".";
       if (!entity)
       {
@@ -287,28 +361,93 @@ private:
     }
   }
 
-  // A renderer for the current model; the previous one is returned for cleanup outside the lock (mutex_ held)
-  std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> restart_cameras()
+  // The spawned entity a scene element "<entity>/<local>" belongs to (nullptr: the world's own)
+  const Entity* owner(const std::string& element) const
   {
-    auto old = std::move(camera_);
-    if (!camera_loader_)
+    const auto slash = element.find('/');
+    for (const auto& e : entities_)
     {
-      return old;
+      if (slash != std::string::npos && element.substr(0, slash) == e.scene.name)
+      {
+        return &e;
+      }
     }
-    declare_camera_defaults();
+    return nullptr;
+  }
+
+  // The lidar sensors of spawned entities in the current model, with parameter defaults (mutex_ held)
+  int declare_lidar_defaults()
+  {
+    int count = 0;
+    for (int i = 0; i < model_->nsensor; i++)
+    {
+      const mjpPlugin* plugin = model_->sensor_type[i] == mjSENS_PLUGIN ?
+                                    mjp_getPluginAtSlot(model_->plugin[model_->sensor_plugin[i]]) :
+                                    nullptr;
+      const char* name = mj_id2name(model_, mjOBJ_SENSOR, i);
+      const Entity* entity = name ? owner(name) : nullptr;
+      if (!plugin || std::string(plugin->name) != "mujoco.plugin.lidar" || !entity)
+      {
+        continue;  // the plugin starts only with an entity lidar (it then also takes the world's, with its defaults)
+      }
+      const std::string local = std::string(name).substr(entity->scene.name.size() + 1);
+      const char* site = mj_id2name(model_, mjOBJ_SITE, model_->sensor_objid[i]);
+      const char* res = mj_getPluginConfig(model_, model_->sensor_plugin[i], "resolution");
+      const bool is_3d = res && std::string(res).find(' ') != std::string::npos &&
+                         std::atoi(std::string(res).substr(std::string(res).find(' ') + 1).c_str()) > 1;
+      const std::string p = std::string("mujoco_plugins.lidars.") + name + ".";
+      const std::string base = (entity->ns == "/" ? "" : entity->ns) + "/" + local;
+      if (!has_parameter(p + "frame_name"))
+      {
+        set_parameter(rclcpp::Parameter(p + "frame_name",
+                                        site ? std::string(site).substr(entity->scene.name.size() + 1) : local));
+      }
+      if (!has_parameter(p + "topic"))
+      {
+        set_parameter(rclcpp::Parameter(p + "topic", base + (is_3d ? "/points" : "/scan")));
+      }
+      count++;
+    }
+    return count;
+  }
+
+  // A plugin instance for the current model (nullptr when it fails to start; mutex_ held)
+  std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> start_plugin(
+      const std::string& type, const rclcpp::Node::SharedPtr& node)
+  {
     try
     {
-      camera_ = camera_loader_->createSharedInstance("mujoco_ros2_control_plugins/CameraPlugin");
-      if (!camera_->init(camera_node_, model_, data_))
+      auto plugin = plugin_loader_->createSharedInstance(type);
+      if (plugin->init(node, model_, data_))
       {
-        RCLCPP_ERROR(get_logger(), "Camera plugin failed to start: no camera images");
-        camera_.reset();
+        return plugin;
       }
+      RCLCPP_ERROR(get_logger(), "%s failed to start", type.c_str());
     }
     catch (const std::exception& e)
     {
-      RCLCPP_ERROR(get_logger(), "Camera plugin: %s", e.what());
-      camera_.reset();
+      RCLCPP_ERROR(get_logger(), "%s: %s", type.c_str(), e.what());
+    }
+    return nullptr;
+  }
+
+  // Sensor plugins (cameras, lidars) for the current model; the previous ones are returned for cleanup outside the
+  // lock (mutex_ held)
+  std::vector<std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase>> restart_sensors()
+  {
+    std::vector<std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase>> old;
+    old.push_back(std::move(camera_));
+    old.push_back(std::move(lidar_));
+    camera_.reset();
+    lidar_.reset();
+    if (camera_node_)
+    {
+      declare_camera_defaults();
+      camera_ = start_plugin("mujoco_ros2_control_plugins/CameraPlugin", camera_node_);
+    }
+    if (declare_lidar_defaults() > 0)
+    {
+      lidar_ = start_plugin("mujoco_ros2_control_plugins/Mujoco3dLidarPlugin", lidar_node_);
     }
     return old;
   }
@@ -342,6 +481,22 @@ private:
         io.msg.name.push_back(io.joints[i].name);
       }
       io.msg.header.frame_id = name;
+      io.root = entity_root_body(model_, name);
+      io.root_dof = -1;
+      if (io.root >= 0 && has_free_joint(model_, io.root))
+      {
+        io.root_dof = model_->jnt_dofadr[model_->body_jntadr[io.root]];
+      }
+      if (created && ground_truth_rate_ > 0.0)
+      {
+        io.odom_pub = create_publisher<nav_msgs::msg::Odometry>(e.ns + "/mujoco/ground_truth", 10);
+      }
+      io.odom.header.frame_id = "world";
+      if (io.root >= 0)
+      {
+        const std::string root = mj_id2name(model_, mjOBJ_BODY, io.root);
+        io.odom.child_frame_id = root.substr(entity_prefix(name).size());
+      }
       io.msg.position.assign(io.joints.size(), 0.0);
       io.msg.velocity.assign(io.joints.size(), 0.0);
       io.msg.effort.assign(io.joints.size(), 0.0);
@@ -370,14 +525,17 @@ private:
     // model and data it renders from are freed
     struct Retired
     {
-      std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> camera;
+      std::vector<std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase>> sensors;
       mjModel* model{ nullptr };
       mjData* data{ nullptr };
       ~Retired()
       {
-        if (camera)
+        for (auto& sensor : sensors)
         {
-          camera->cleanup();
+          if (sensor)
+          {
+            sensor->cleanup();
+          }
         }
         mj_deleteData(data);
         mj_deleteModel(model);
@@ -404,7 +562,7 @@ private:
     entities_ = entities;
     removed_ = removed;
     update_io();
-    retired.camera = restart_cameras();
+    retired.sensors = restart_sensors();
     reset_pacing_ = true;
     RCLCPP_INFO(get_logger(), "Scene rebuilt in %.0f ms: %zu entities, nq=%d nu=%d",
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
@@ -838,11 +996,14 @@ private:
   SceneOptions options_;
   double real_time_factor_{ 1.0 };
   double camera_rate_{ 30.0 };
+  double ground_truth_rate_{ 100.0 };
 
-  using CameraLoader = pluginlib::ClassLoader<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase>;
-  std::unique_ptr<CameraLoader> camera_loader_;  // before camera_: the plugin library outlives the instance
+  using PluginLoader = pluginlib::ClassLoader<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase>;
+  std::unique_ptr<PluginLoader> plugin_loader_;  // before the instances: the plugin libraries outlive them
   rclcpp::Node::SharedPtr camera_node_;
+  rclcpp::Node::SharedPtr lidar_node_;
   std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> camera_;
+  std::shared_ptr<mujoco_ros2_control_plugins::MuJoCoROS2ControlPluginBase> lidar_;
 
   std::mutex mutex_;          // model_, data_ (physics thread and service callbacks)
   std::mutex rebuild_mutex_;  // entities_ and one rebuild at a time

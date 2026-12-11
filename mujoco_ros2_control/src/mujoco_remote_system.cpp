@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-// ros2_control hardware for a robot spawned into a running mujoco_sim_server: joint states come from and position
-// commands go to the server's per-entity topics, so the controller_manager runs in the robot's own process.
+// ros2_control hardware for a robot spawned into a running mujoco_sim_server: joint states come from and commands
+// go to the server's per-entity topics, so the controller_manager runs in the robot's own process.
 //
 //   <hardware>
 //     <plugin>mujoco_ros2_control/MujocoRemoteSystem</plugin>
@@ -24,7 +24,8 @@
 //     <param name="state_timeout">30.0</param>             <!-- s to wait for the entity at configure; optional -->
 //   </hardware>
 //
-// Joints: position command; position / velocity / effort states. Joints the entity lacks are refused at configure.
+// Joints: position and / or velocity commands (to the joint's MJCF <position> / <velocity> actuators); position /
+// velocity / effort states. Joints the entity lacks are refused at configure.
 
 #include <atomic>
 #include <chrono>
@@ -87,13 +88,20 @@ public:
       j.name = joint.name;
       for (const auto& c : joint.command_interfaces)
       {
-        if (c.name != hardware_interface::HW_IF_POSITION)
+        if (c.name == hardware_interface::HW_IF_POSITION)
         {
-          RCLCPP_FATAL(get_logger(), "joint '%s': command interface '%s' is not supported (position only)",
+          j.position_commanded = true;
+        }
+        else if (c.name == hardware_interface::HW_IF_VELOCITY)
+        {
+          j.velocity_commanded = true;
+        }
+        else
+        {
+          RCLCPP_FATAL(get_logger(), "joint '%s': command interface '%s' is not supported (position, velocity)",
                        joint.name.c_str(), c.name.c_str());
           return CallbackReturn::ERROR;
         }
-        j.commanded = true;
       }
       for (const auto& s : joint.state_interfaces)
       {
@@ -131,9 +139,13 @@ public:
     std::vector<hardware_interface::CommandInterface> out;
     for (auto& j : joints_)
     {
-      if (j.commanded)
+      if (j.position_commanded)
       {
         out.emplace_back(j.name, hardware_interface::HW_IF_POSITION, &j.command);
+      }
+      if (j.velocity_commanded)
+      {
+        out.emplace_back(j.name, hardware_interface::HW_IF_VELOCITY, &j.velocity_command);
       }
     }
     return out;
@@ -192,29 +204,24 @@ public:
     }
     state_names_ = latest_.name;
     copy_state();
-    for (auto& j : joints_)
-    {
-      j.command = j.position;  // hold where the entity is
-    }
+    hold();
     command_msg_.name.clear();
     for (const auto& j : joints_)
     {
-      if (j.commanded)
+      if (j.commanded())
       {
         command_msg_.name.push_back(j.name);
       }
     }
-    command_msg_.position.assign(command_msg_.name.size(), 0.0);
+    command_msg_.position.assign(command_msg_.name.size(), kNaN);
+    command_msg_.velocity.assign(command_msg_.name.size(), kNaN);
     RCLCPP_INFO(get_logger(), "Connected to entity '%s': %zu joints", entity_.c_str(), joints_.size());
     return CallbackReturn::SUCCESS;
   }
 
   CallbackReturn on_activate(const rclcpp_lifecycle::State&) override
   {
-    for (auto& j : joints_)
-    {
-      j.command = j.position;
-    }
+    hold();
     return CallbackReturn::SUCCESS;
   }
 
@@ -251,10 +258,12 @@ public:
     bool any = false;
     for (const auto& j : joints_)
     {
-      if (j.commanded)
+      if (j.commanded())
       {
-        command_msg_.position[k++] = j.command;
-        any = any || !std::isnan(j.command);
+        command_msg_.position[k] = j.position_commanded ? j.command : kNaN;
+        command_msg_.velocity[k] = j.velocity_commanded ? j.velocity_command : kNaN;
+        any = any || !std::isnan(command_msg_.position[k]) || !std::isnan(command_msg_.velocity[k]);
+        k++;
       }
     }
     if (any && command_pub_)
@@ -265,16 +274,34 @@ public:
   }
 
 private:
+  static constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
   struct Joint
   {
     std::string name;
-    bool commanded{ false };
+    bool position_commanded{ false };
+    bool velocity_commanded{ false };
     size_t index{ 0 };
     double position{ 0.0 };
     double velocity{ 0.0 };
     double effort{ 0.0 };
-    double command{ std::numeric_limits<double>::quiet_NaN() };
+    double command{ kNaN };           // position
+    double velocity_command{ kNaN };  // velocity
+    bool commanded() const
+    {
+      return position_commanded || velocity_commanded;
+    }
   };
+
+  // Hold where the entity is: position commands at the current positions, velocity commands at rest
+  void hold()
+  {
+    for (auto& j : joints_)
+    {
+      j.command = j.position;
+      j.velocity_command = 0.0;
+    }
+  }
 
   // latest_ -> joint values (call with state_mutex_ held)
   void copy_state()
