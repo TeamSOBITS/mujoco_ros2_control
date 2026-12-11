@@ -276,6 +276,22 @@ TEST_F(SceneBuilderTest, PreParsedSpecsAreReusedUnchanged)
   }
 }
 
+TEST_F(SceneBuilderTest, EntityJointsListTheRobotsJointsAndPositionActuators)
+{
+  const auto a = bot("a", 0.0, 0.0, 0.0);
+  const auto b = bot("b", 1.0, 0.0, 0.0);
+  rebuild({ a, b }, { a, b });
+  const auto joints = mujoco_ros2_control::entity_joints(model_, "b");
+  ASSERT_EQ(joints.size(), 2u);  // the world's free box and a's joints are not listed
+  EXPECT_EQ(joints[0].name, "slide");
+  EXPECT_EQ(joints[0].qposadr, model_->jnt_qposadr[mj_name2id(model_, mjOBJ_JOINT, "b/slide")]);
+  ASSERT_EQ(joints[0].position_actuators.size(), 1u);
+  EXPECT_STREQ(mj_id2name(model_, mjOBJ_ACTUATOR, joints[0].position_actuators[0]), "b/slide_pos");
+  EXPECT_EQ(joints[1].name, "hinge");
+  EXPECT_TRUE(joints[1].position_actuators.empty());  // a motor is not a position actuator
+  EXPECT_TRUE(mujoco_ros2_control::entity_joints(model_, "c").empty());
+}
+
 TEST_F(SceneBuilderTest, Errors)
 {
   std::string error;

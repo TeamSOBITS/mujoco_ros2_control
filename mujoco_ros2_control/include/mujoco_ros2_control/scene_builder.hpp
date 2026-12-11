@@ -101,4 +101,20 @@ bool apply_entity_keyframe(const SceneEntity& entity, const mjModel* model, mjDa
 /// Body id of the entity's root body (the first body of its MJCF), or -1.
 int entity_root_body(const mjModel* model, const std::string& entity_name);
 
+/// A hinge or slide joint of an entity, with the scene addresses needed to read and command it.
+struct EntityJoint
+{
+  std::string name;  ///< without the entity prefix (the robot's own joint name)
+  int id{ -1 };
+  int qposadr{ -1 };
+  int dofadr{ -1 };
+  std::vector<int> position_actuators;  ///< actuators that track a position of this joint
+};
+
+/// The entity's hinge and slide joints in model order.
+std::vector<EntityJoint> entity_joints(const mjModel* model, const std::string& entity_name);
+
+/// True for a joint actuator with a position-like affine bias (MJCF <position>, or <general> set up as one).
+bool is_position_actuator(const mjModel* model, int actuator);
+
 }  // namespace mujoco_ros2_control

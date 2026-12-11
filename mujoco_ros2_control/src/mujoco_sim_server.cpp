@@ -22,6 +22,11 @@
 //
 // Services (under the node name): spawn_entity, delete_entity, get_entities, get_entity_state,
 // get_simulator_features. Publishes /clock. Spawned entities are named "<name>/<element>" in the scene.
+//
+// Joint exchange per entity (MujocoRemoteSystem is the ros2_control side), names without the entity prefix:
+//   ~/<entity>/joint_states    sensor_msgs/JointState, every physics step, sim-time stamp
+//                              (position, velocity, effort = actuator force on the joint)
+//   ~/<entity>/joint_commands  sensor_msgs/JointState (name + position): ctrl of the joint's position actuators
 
 #include <malloc.h>
 
@@ -39,6 +44,7 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rosgraph_msgs/msg/clock.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <simulation_interfaces/msg/simulator_features.hpp>
 #include <simulation_interfaces/srv/delete_entity.hpp>
 #include <simulation_interfaces/srv/get_entities.hpp>
@@ -114,6 +120,16 @@ private:
     std::string ns;
   };
 
+  // Joint exchange of one entity; joints are re-resolved on every rebuild
+  struct EntityIo
+  {
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr state_pub;
+    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr command_sub;
+    std::vector<EntityJoint> joints;
+    std::map<std::string, size_t> by_name;
+    sensor_msgs::msg::JointState msg;
+  };
+
   // Steps in real time (times real_time_factor); publishes /clock after each step
   void physics_loop()
   {
@@ -145,6 +161,7 @@ private:
           mj_step(model_, data_);
           ++steps;
           publish_clock();
+          publish_joint_states();
         }
       }
       std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -156,6 +173,80 @@ private:
     rosgraph_msgs::msg::Clock msg;
     msg.clock = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
     clock_pub_->publish(msg);
+  }
+
+  void publish_joint_states()
+  {
+    const auto stamp = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
+    for (auto& [name, io] : io_)
+    {
+      auto& msg = io.msg;
+      msg.header.stamp = stamp;
+      for (size_t i = 0; i < io.joints.size(); i++)
+      {
+        msg.position[i] = data_->qpos[io.joints[i].qposadr];
+        msg.velocity[i] = data_->qvel[io.joints[i].dofadr];
+        msg.effort[i] = data_->qfrc_actuator[io.joints[i].dofadr];
+      }
+      io.state_pub->publish(msg);
+    }
+  }
+
+  void on_command(const std::string& entity, const sensor_msgs::msg::JointState& msg)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto io = io_.find(entity);
+    if (io == io_.end())
+    {
+      return;
+    }
+    for (size_t i = 0; i < msg.name.size() && i < msg.position.size(); i++)
+    {
+      const auto j = io->second.by_name.find(msg.name[i]);
+      if (j == io->second.by_name.end() || std::isnan(msg.position[i]))
+      {
+        continue;
+      }
+      for (const int a : io->second.joints[j->second].position_actuators)
+      {
+        data_->ctrl[a] = msg.position[i];
+      }
+    }
+  }
+
+  // Match io_ to entities_ and re-resolve joint addresses in the current model (call with mutex_ held)
+  void update_io()
+  {
+    for (auto it = io_.begin(); it != io_.end();)
+    {
+      it = exists(it->first) ? std::next(it) : io_.erase(it);
+    }
+    for (const auto& e : entities_)
+    {
+      const auto& name = e.scene.name;
+      auto [it, created] = io_.try_emplace(name);
+      auto& io = it->second;
+      if (created)
+      {
+        io.state_pub = create_publisher<sensor_msgs::msg::JointState>("~/" + name + "/joint_states",
+                                                                      rclcpp::SensorDataQoS());
+        io.command_sub = create_subscription<sensor_msgs::msg::JointState>(
+            "~/" + name + "/joint_commands", rclcpp::SensorDataQoS(),
+            [this, name](const sensor_msgs::msg::JointState& msg) { on_command(name, msg); });
+      }
+      io.joints = entity_joints(model_, name);
+      io.by_name.clear();
+      io.msg.name.clear();
+      for (size_t i = 0; i < io.joints.size(); i++)
+      {
+        io.by_name[io.joints[i].name] = i;
+        io.msg.name.push_back(io.joints[i].name);
+      }
+      io.msg.header.frame_id = name;
+      io.msg.position.assign(io.joints.size(), 0.0);
+      io.msg.velocity.assign(io.joints.size(), 0.0);
+      io.msg.effort.assign(io.joints.size(), 0.0);
+    }
   }
 
   // Swap in a scene with `entities`, carrying the running state; `spawned` start from their own keyframe
@@ -191,7 +282,8 @@ private:
     model_ = model;
     data_ = data;
     entities_ = entities;
-    reset_pacing_ = true;  // the sim paused while compiling: continue from here instead of catching up
+    update_io();
+    reset_pacing_ = true;
     RCLCPP_INFO(get_logger(), "Scene rebuilt in %.0f ms: %zu entities, nq=%d nu=%d",
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                 entities.size(), static_cast<int>(model_->nq), static_cast<int>(model_->nu));
@@ -253,9 +345,10 @@ private:
       return fail(si::srv::SpawnEntity::Response::NO_RESOURCE, "uri and resource_string are both empty");
     }
     std::string name = req->name;
-    if (name.empty() || name.find('/') != std::string::npos)
+    // The name becomes a topic name token and the scene prefix
+    if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
     {
-      return fail(si::srv::SpawnEntity::Response::NAME_INVALID, "name must be non-empty and contain no '/'");
+      return fail(si::srv::SpawnEntity::Response::NAME_INVALID, "name must match [A-Za-z_][A-Za-z0-9_]*");
     }
     if (exists(name))
     {
@@ -418,6 +511,7 @@ private:
   mjModel* model_{ nullptr };
   mjData* data_{ nullptr };
   std::vector<Entity> entities_;
+  std::map<std::string, EntityIo> io_;
   bool reset_pacing_{ true };
 
   std::atomic<bool> stop_{ false };

@@ -324,11 +324,8 @@ bool apply_entity_keyframe(const SceneEntity& entity, const mjModel* model, mjDa
     }
     // Position-like actuators (affine bias with a position term) hold the keyframe pose of their joint;
     // every other actuator takes the keyframe's own ctrl
-    const int joint = own->actuator_trnid[2 * a];
-    const bool position_like = own->actuator_biastype[a] == mjBIAS_AFFINE &&
-                               own->actuator_biasprm[a * mjNBIAS + 1] != 0 && own->actuator_trntype[a] == mjTRN_JOINT &&
-                               (own->jnt_type[joint] == mjJNT_HINGE || own->jnt_type[joint] == mjJNT_SLIDE);
-    data->ctrl[scene_a] = position_like ? key_qpos[own->jnt_qposadr[joint]] : own->key_ctrl[key * own->nu + a];
+    data->ctrl[scene_a] = is_position_actuator(own.get(), a) ? key_qpos[own->jnt_qposadr[own->actuator_trnid[2 * a]]] :
+                                                                own->key_ctrl[key * own->nu + a];
   }
   mj_forward(model, data);
   return true;
@@ -346,6 +343,44 @@ int entity_root_body(const mjModel* model, const std::string& entity_name)
     }
   }
   return -1;
+}
+
+bool is_position_actuator(const mjModel* model, int actuator)
+{
+  if (model->actuator_trntype[actuator] != mjTRN_JOINT || model->actuator_biastype[actuator] != mjBIAS_AFFINE ||
+      model->actuator_biasprm[actuator * mjNBIAS + 1] == 0)
+  {
+    return false;
+  }
+  const int type = model->jnt_type[model->actuator_trnid[2 * actuator]];
+  return type == mjJNT_HINGE || type == mjJNT_SLIDE;
+}
+
+std::vector<EntityJoint> entity_joints(const mjModel* model, const std::string& entity_name)
+{
+  const std::string prefix = entity_prefix(entity_name);
+  std::vector<EntityJoint> joints;
+  std::map<int, size_t> by_id;
+  for (int j = 0; j < model->njnt; j++)
+  {
+    const char* name = mj_id2name(model, mjOBJ_JOINT, j);
+    const int type = model->jnt_type[j];
+    if (!name || std::string(name).rfind(prefix, 0) != 0 || (type != mjJNT_HINGE && type != mjJNT_SLIDE))
+    {
+      continue;
+    }
+    by_id[j] = joints.size();
+    joints.push_back({ std::string(name).substr(prefix.size()), j, model->jnt_qposadr[j], model->jnt_dofadr[j], {} });
+  }
+  for (int a = 0; a < model->nu; a++)
+  {
+    const auto it = is_position_actuator(model, a) ? by_id.find(model->actuator_trnid[2 * a]) : by_id.end();
+    if (it != by_id.end())
+    {
+      joints[it->second].position_actuators.push_back(a);
+    }
+  }
+  return joints;
 }
 
 }  // namespace mujoco_ros2_control
