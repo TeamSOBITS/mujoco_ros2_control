@@ -366,3 +366,49 @@ int main(int argc, char** argv)
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+// An empty depth_topic turns depth off (no publisher; colour and info still publish); with image_topic also empty the
+// camera is disabled.
+TEST_F(CameraPluginTest, EmptyTopicTurnsStreamOff)
+{
+  const std::string param_prefix = "mujoco_plugins." + plugin_node_->get_sub_namespace() + ".";
+  plugin_node_->declare_parameter(param_prefix + "color_cam.depth_topic", std::string(""));
+  plugin_node_->declare_parameter(param_prefix + "off_cam.depth_topic", std::string(""));
+  plugin_node_->declare_parameter(param_prefix + "off_cam.image_topic", std::string(""));
+  load_model(R"(<?xml version="1.0"?>
+<mujoco model="stream_switches">
+  <worldbody>
+    <body name="box" pos="0 0 0.1">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <geom type="box" size="0.05 0.05 0.05"/>
+    </body>
+    <camera name="color_cam" pos="0 -1 1" xyaxes="1 0 0 0 0.707 0.707" fovy="60" resolution="64 48"/>
+    <camera name="off_cam" pos="0 1 1" xyaxes="-1 0 0 0 0.707 -0.707" fovy="60" resolution="64 48"/>
+  </worldbody>
+</mujoco>
+)");
+  mujoco_ros2_control_plugins::CameraPlugin plugin;
+  EXPECT_TRUE(plugin.init(plugin_node_, model_, data_, []() { return 0; }));
+  wait_for_rendering(plugin);
+
+  EXPECT_EQ(plugin_node_->count_publishers("/camera_plugin/color_cam/color"), 1u);
+  EXPECT_EQ(plugin_node_->count_publishers("/camera_plugin/color_cam/camera_info"), 1u);
+  EXPECT_EQ(plugin_node_->count_publishers("/camera_plugin/color_cam/depth"), 0u);
+  EXPECT_EQ(plugin_node_->count_publishers("/camera_plugin/off_cam/camera_info"), 0u);
+
+  std::atomic<bool> received_image{ false };
+  auto image_sub = node_->create_subscription<sensor_msgs::msg::Image>(
+      "/camera_plugin/color_cam/color", 1, [&](sensor_msgs::msg::Image::SharedPtr msg) {
+        received_image = msg->width == 64u && msg->data.size() == 64u * 48u * 3u;
+      });
+  wait_for_subscriber_match(image_sub);
+  const auto deadline = std::chrono::steady_clock::now() + WAIT_TIMEOUT;
+  while (!received_image && std::chrono::steady_clock::now() < deadline)
+  {
+    plugin.trigger_update();
+    std::this_thread::sleep_for(POLL_INTERVAL);
+  }
+  EXPECT_TRUE(received_image);
+  plugin.cleanup();
+}

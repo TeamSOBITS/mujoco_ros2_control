@@ -71,6 +71,8 @@ Then including the plugin will publish the following topics:
    Type: sensor_msgs/msg/Image
 
 Frame and topic names can be overridden using the yaml configuration.
+An empty ``image_topic`` or ``depth_topic`` (``""``) turns that stream off: no publisher, and the depth (or colour)
+buffer is not read back. A camera with both empty is disabled.
 Note that any number of cameras can be configured in the plugin configuration.
 
 **Example configuration**
@@ -611,6 +613,10 @@ The available parameters are:
      - ``string``
      - ``/scan`` or ``/points``
      - Topic name to publish messages. Defaults to ``/scan`` for 2D sensors and ``/points`` for 3D sensors.
+   * - ``<sensor_name>.enabled``
+     - ``bool``
+     - ``true``
+     - ``false`` keeps the sensor off ROS: no publisher and no message conversion (MuJoCo still computes it).
 
 .. code-block:: yaml
 

@@ -228,6 +228,18 @@ bool Mujoco3dLidarPlugin::register_sensor(const mjModel* model, int sensor_idx)
   }
   lidar_config.frame_name = node_->get_parameter(frame_name_param).as_string();
 
+  // enabled: false keeps the sensor off ROS (no publisher, no conversion; MuJoCo still computes it)
+  const std::string enabled_param = param_prefix + lidar_config.name + ".enabled";
+  if (!node_->has_parameter(enabled_param))
+  {
+    node_->declare_parameter(enabled_param, true);
+  }
+  if (!node_->get_parameter(enabled_param).as_bool())
+  {
+    RCLCPP_INFO(node_->get_logger(), "Lidar sensor '%s' disabled", lidar_config.name.c_str());
+    return true;
+  }
+
   const std::string lidar_topic_param = param_prefix + lidar_config.name + ".topic";
   if (!node_->has_parameter(lidar_topic_param))
   {

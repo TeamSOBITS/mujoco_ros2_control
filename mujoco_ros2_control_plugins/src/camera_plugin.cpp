@@ -235,6 +235,12 @@ bool CameraPlugin::register_cameras()
     }
     camera.trigger_service_name = node_->get_parameter(param_ns + "trigger_service_name").as_string();
 
+    // An empty image_topic / depth_topic turns that stream off; a camera with neither is disabled
+    if (camera.image_topic.empty() && camera.depth_topic.empty())
+    {
+      camera.policy = CameraPolicy::DISABLED;
+      policy_str = "disabled";
+    }
     RCLCPP_INFO(node_->get_logger(), "Adding camera: '%s'", cam_name);
     RCLCPP_INFO(node_->get_logger(), "    policy: '%s'", policy_str.c_str());
     RCLCPP_INFO(node_->get_logger(), "    frame_name: '%s'", camera.frame_name.c_str());
@@ -243,8 +249,10 @@ bool CameraPlugin::register_cameras()
       continue;
     }
     RCLCPP_INFO(node_->get_logger(), "    info_topic: '%s'", camera.info_topic.c_str());
-    RCLCPP_INFO(node_->get_logger(), "    image_topic: '%s'", camera.image_topic.c_str());
-    RCLCPP_INFO(node_->get_logger(), "    depth_topic: '%s'", camera.depth_topic.c_str());
+    RCLCPP_INFO(node_->get_logger(), "    image_topic: '%s'",
+                camera.image_topic.empty() ? "(off)" : camera.image_topic.c_str());
+    RCLCPP_INFO(node_->get_logger(), "    depth_topic: '%s'",
+                camera.depth_topic.empty() ? "(off)" : camera.depth_topic.c_str());
     if (camera.policy == CameraPolicy::POLLED)
     {
       RCLCPP_INFO(node_->get_logger(), "    trigger_service_name: '%s'", camera.trigger_service_name.c_str());
@@ -252,8 +260,14 @@ bool CameraPlugin::register_cameras()
 
     // Configure publishers and services
     camera.camera_info_pub = node_->create_publisher<sensor_msgs::msg::CameraInfo>(camera.info_topic, 1);
-    camera.image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.image_topic, 1);
-    camera.depth_image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.depth_topic, 1);
+    if (!camera.image_topic.empty())
+    {
+      camera.image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.image_topic, 1);
+    }
+    if (!camera.depth_topic.empty())
+    {
+      camera.depth_image_pub = node_->create_publisher<sensor_msgs::msg::Image>(camera.depth_topic, 1);
+    }
     if (camera.policy == CameraPolicy::POLLED)
     {
       camera.trigger_service = node_->create_service<std_srvs::srv::Trigger>(
@@ -582,14 +596,17 @@ void CameraPlugin::render_and_publish_camera(CameraData& camera, const rclcpp::T
   mjv_updateScene(mj_model_, mj_camera_data_, &mjv_opt_, NULL, &camera.mjv_cam, mjCAT_ALL, &mjv_scn_);
   mjr_render(camera.viewport, &mjv_scn_, &mjr_con_);
 
-  // Copy image into relevant buffers
-  mjr_readPixels(camera.image_buffer.data(), camera.depth_buffer.data(), camera.viewport, &mjr_con_);
+  // Copy image into relevant buffers (only the streams that are on)
+  const bool color = static_cast<bool>(camera.image_pub);
+  const bool depth = static_cast<bool>(camera.depth_image_pub);
+  mjr_readPixels(color ? camera.image_buffer.data() : nullptr, depth ? camera.depth_buffer.data() : nullptr,
+                 camera.viewport, &mjr_con_);
 
   // Step 2: Adjust the images and copy depth data.
   // Fix non-linear depth buffer and flip it vertically (OpenGL's origin is the bottom left)
   // https://github.com/google-deepmind/mujoco/blob/3.4.0/python/mujoco/renderer.py#L190
   auto* depth_out = reinterpret_cast<float*>(camera.depth_image.data.data());
-  for (uint32_t h = 0; h < camera.height; ++h)
+  for (uint32_t h = 0; depth && h < camera.height; ++h)
   {
     const float* src_row = camera.depth_buffer.data() + static_cast<size_t>(h) * camera.width;
     float* dst_row = depth_out + static_cast<size_t>(camera.height - 1 - h) * camera.width;
@@ -601,7 +618,7 @@ void CameraPlugin::render_and_publish_camera(CameraData& camera, const rclcpp::T
 
   // OpenGL's coordinate system's origin is in the bottom left, so we invert the images row-by-row
   const auto row_size = camera.width * 3;
-  for (uint32_t h = 0; h < camera.height; ++h)
+  for (uint32_t h = 0; color && h < camera.height; ++h)
   {
     const auto src_idx = h * row_size;
     const auto dest_idx = (camera.height - 1 - h) * row_size;
@@ -613,8 +630,14 @@ void CameraPlugin::render_and_publish_camera(CameraData& camera, const rclcpp::T
   camera.depth_image.header.stamp = stamp;
   camera.camera_info.header.stamp = stamp;
 
-  camera.image_pub->publish(camera.image);
-  camera.depth_image_pub->publish(camera.depth_image);
+  if (color)
+  {
+    camera.image_pub->publish(camera.image);
+  }
+  if (depth)
+  {
+    camera.depth_image_pub->publish(camera.depth_image);
+  }
   camera.camera_info_pub->publish(camera.camera_info);
 }
 

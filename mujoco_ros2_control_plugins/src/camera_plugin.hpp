@@ -126,7 +126,7 @@ struct CameraData
  *     frame_name: <camera_name>_frame
  *     info_topic: <camera_name>/camera_info
  *     image_topic: <camera_name>/color
- *     depth_topic: <camera_name>/depth
+ *     depth_topic: <camera_name>/depth  # "" turns the depth stream off (no readback); image_topic likewise
  *     trigger_service_name: <camera_name>/trigger  # only used for polling camera policy
  *
  * Implementation notes

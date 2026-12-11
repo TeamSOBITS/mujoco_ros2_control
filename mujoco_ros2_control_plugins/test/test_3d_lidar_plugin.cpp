@@ -221,6 +221,54 @@ TEST_F(Mujoco3dLidarPluginTest, Test2dLidar)
   plugin.cleanup();
 }
 
+// enabled: false keeps a lidar off ROS (no publisher); the other lidar still publishes.
+TEST_F(Mujoco3dLidarPluginTest, DisabledLidarHasNoPublisher)
+{
+  const std::string prefix = "mujoco_plugins." + plugin_node_->get_sub_namespace() + ".";
+  plugin_node_->declare_parameter(prefix + "scan_off.enabled", false);
+  plugin_node_->declare_parameter(prefix + "scan_off.topic", std::string("/scan_off"));
+  plugin_node_->declare_parameter(prefix + "scan_on.topic", std::string("/scan_on"));
+  load_model(R"(<?xml version="1.0"?>
+<mujoco model="lidar_switch">
+  <worldbody>
+    <geom type="plane" size="5 5 0.1"/>
+    <site name="site_on" pos="0 0 0.5"/>
+    <site name="site_off" pos="0 0 0.6"/>
+  </worldbody>
+  <extension>
+    <plugin plugin="mujoco.plugin.lidar">
+      <instance name="scan_on">
+        <config key="resolution" value="8 1"/>
+        <config key="azimuth_range" value="-1.57 1.57"/>
+        <config key="elevation_range" value="0.0"/>
+        <config key="max_range" value="10.0"/>
+      </instance>
+      <instance name="scan_off">
+        <config key="resolution" value="8 1"/>
+        <config key="azimuth_range" value="-1.57 1.57"/>
+        <config key="elevation_range" value="0.0"/>
+        <config key="max_range" value="10.0"/>
+      </instance>
+    </plugin>
+  </extension>
+  <sensor>
+    <plugin instance="scan_on" name="scan_on" objtype="site" objname="site_on"/>
+    <plugin instance="scan_off" name="scan_off" objtype="site" objname="site_off"/>
+  </sensor>
+</mujoco>
+)");
+  mujoco_ros2_control_plugins::Mujoco3dLidarPlugin plugin;
+  EXPECT_TRUE(plugin.init(plugin_node_, model_, data_));
+  EXPECT_EQ(node_->count_publishers("/scan_on"), 1u);
+  EXPECT_EQ(node_->count_publishers("/scan_off"), 0u);
+  for (int i = 0; i < 5; ++i)
+  {
+    mj_step(model_, data_);
+    plugin.update_write(model_, data_);
+  }
+  plugin.cleanup();
+}
+
 TEST_F(Mujoco3dLidarPluginTest, Test2dLidarNoReturnIsInfAndTiming)
 {
   load_model(R"(<?xml version="1.0"?>
