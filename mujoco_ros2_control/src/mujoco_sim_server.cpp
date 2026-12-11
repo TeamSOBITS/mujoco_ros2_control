@@ -23,7 +23,8 @@
 // Services (under the node name): spawn_entity, delete_entity, get_entities, get_entity_state, set_entity_state,
 // reset_simulation, get_simulator_features. Publishes /clock. Spawned entities are named "<name>/<element>" in the
 // scene. The world's own free bodies (children of the world with a free joint) are entities too, by body name;
-// deleting one leaves it out of the scene until a reset with SCOPE_SPAWNED. Entity names may start with '/' (ignored).
+// deleting one, or a fixed top-level body (furniture), leaves it out of the scene until a reset with SCOPE_SPAWNED.
+// Entity names may start with '/' (ignored).
 //
 // Joint exchange per entity (MujocoRemoteSystem is the ros2_control side), names without the entity prefix:
 //   ~/<entity>/joint_states    sensor_msgs/JointState, every physics step, sim-time stamp
@@ -612,6 +613,13 @@ private:
   // Body id of a free body of the world itself (not of a spawned entity) named `name`, or -1 (mutex_ held)
   int world_object(const std::string& name) const
   {
+    const int b = world_body(name);
+    return b >= 0 && has_free_joint(model_, b) ? b : -1;
+  }
+
+  // Body id of a top-level body of the world itself, free or fixed (furniture), named `name`, or -1 (mutex_ held)
+  int world_body(const std::string& name) const
+  {
     for (const auto& e : entities_)
     {
       if (name.rfind(entity_prefix(e.scene.name), 0) == 0)
@@ -620,7 +628,7 @@ private:
       }
     }
     const int b = name.empty() ? -1 : mj_name2id(model_, mjOBJ_BODY, name.c_str());
-    return b > 0 && model_->body_parentid[b] == 0 && has_free_joint(model_, b) ? b : -1;
+    return b > 0 && model_->body_parentid[b] == 0 ? b : -1;
   }
 
   Entity* find(const std::string& name)
@@ -763,7 +771,12 @@ private:
     auto removed = removed_;
     if (entities.size() == entities_.size())
     {
-      if (!taken(name))
+      bool in_world;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        in_world = world_body(name) >= 0;  // a world object, or furniture (a task replaces it with its own model)
+      }
+      if (!in_world)
       {
         res->result.result = Result::RESULT_NOT_FOUND;
         res->result.error_message = "no entity '" + name + "'";
