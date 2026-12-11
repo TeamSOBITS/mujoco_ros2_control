@@ -61,6 +61,31 @@ SpecPtr copy_or_parse(const SceneEntity& entity, std::string& error)
   return copy;
 }
 
+// The entity's root body (first body of its MJCF) and its own orientation as a quaternion; euler / axisangle / ...
+// are resolved and the root switched to quat, so a composed quat is what compiles
+mjsBody* root_body(mjSpec* spec, const std::string& entity_name, double quat[4], std::string& error)
+{
+  mjsElement* first = mjs_firstChild(mjs_findBody(spec, "world"), mjOBJ_BODY, 0);
+  mjsBody* root = first ? mjs_asBody(first) : nullptr;
+  if (!root)
+  {
+    error = "entity '" + entity_name + "' has no body";
+    return nullptr;
+  }
+  if (root->alt.type == mjORIENTATION_QUAT)
+  {
+    mju_copy4(quat, root->quat);
+  }
+  else if (const char* err = mjs_resolveOrientation(quat, spec->compiler.degree, spec->compiler.eulerseq, &root->alt))
+  {
+    error = "entity '" + entity_name + "' root orientation: " + err;
+    return nullptr;
+  }
+  mju_normalize4(quat);
+  root->alt.type = mjORIENTATION_QUAT;
+  return root;
+}
+
 int integrator_from_name(const std::string& name)
 {
   static const std::map<std::string, int> names{ { "euler", mjINT_EULER },
@@ -161,6 +186,16 @@ mjModel* build_scene(const SpecHandle& world_spec, const std::vector<SceneEntity
     }
     world->option.integrator = integrator;
   }
+  // Deleting from this fresh copy is safe (deleting attached subtrees in place was not, see build_scene's doc)
+  for (const auto& name : options.removed_world_bodies)
+  {
+    mjsBody* body = mjs_findBody(world.get(), name.c_str());
+    if (body && mjs_getParent(body->element) == mjs_findBody(world.get(), "world") && mjs_delete(world.get(), body->element))
+    {
+      error = "removing world body '" + name + "': " + mjs_getError(world.get());
+      return nullptr;
+    }
+  }
   // Attach copies the entity, so its spec can be freed right after
   mjs_setDeepCopy(world.get(), 1);
   mjsBody* world_body = mjs_findBody(world.get(), "world");
@@ -177,11 +212,10 @@ mjModel* build_scene(const SpecHandle& world_spec, const std::vector<SceneEntity
     {
       mjs_delete(spec.get(), key);
     }
-    mjsElement* first = mjs_firstChild(mjs_findBody(spec.get(), "world"), mjOBJ_BODY, 0);
-    mjsBody* root = first ? mjs_asBody(first) : nullptr;
+    mjtNum own[4];
+    mjsBody* root = root_body(spec.get(), entity.name, own, error);
     if (!root)
     {
-      error = "entity '" + entity.name + "' has no body";
       return nullptr;
     }
     // The spawn pose composed with the root body's own pose (the attach frame's pose is not applied in MuJoCo 3.12)
@@ -191,7 +225,7 @@ mjModel* build_scene(const SpecHandle& world_spec, const std::vector<SceneEntity
     {
       root->pos[i] = entity.pos[i] + pos[i];
     }
-    mju_mulQuat(quat, entity.quat.data(), root->quat);
+    mju_mulQuat(quat, entity.quat.data(), own);
     mju_normalize4(quat);
     for (int i = 0; i < 4; i++)
     {
@@ -343,6 +377,75 @@ int entity_root_body(const mjModel* model, const std::string& entity_name)
     }
   }
   return -1;
+}
+
+bool has_free_joint(const mjModel* model, int body)
+{
+  return body > 0 && body < model->nbody && model->body_jntnum[body] > 0 &&
+         model->jnt_type[model->body_jntadr[body]] == mjJNT_FREE;
+}
+
+std::vector<int> free_bodies(const mjModel* model)
+{
+  std::vector<int> bodies;
+  for (int b = 1; b < model->nbody; b++)
+  {
+    if (model->body_parentid[b] == 0 && has_free_joint(model, b))
+    {
+      bodies.push_back(b);
+    }
+  }
+  return bodies;
+}
+
+bool place_entity_root(SceneEntity& entity, const std::array<double, 3>& pos, const std::array<double, 4>& quat,
+                       std::string& error)
+{
+  SpecPtr spec = copy_or_parse(entity, error);
+  if (!spec)
+  {
+    return false;
+  }
+  mjtNum own[4];
+  mjsBody* root = root_body(spec.get(), entity.name, own, error);
+  if (!root)
+  {
+    return false;
+  }
+  // build_scene: world = (entity.pos + R(entity.quat) * root.pos, entity.quat * own), solved for entity.pos / quat
+  mjtNum q[4], target[4], own_inv[4], offset[3];
+  mju_copy4(target, quat.data());
+  mju_normalize4(target);
+  mju_negQuat(own_inv, own);
+  mju_mulQuat(q, target, own_inv);
+  mju_normalize4(q);
+  mju_rotVecQuat(offset, root->pos, q);
+  for (int i = 0; i < 3; i++)
+  {
+    entity.pos[i] = pos[i] - offset[i];
+  }
+  for (int i = 0; i < 4; i++)
+  {
+    entity.quat[i] = q[i];
+  }
+  return true;
+}
+
+void set_free_body_state(const mjModel* model, mjData* data, int body, const double pos[3], const double quat[4],
+                         const double linear[3], const double angular[3])
+{
+  const int j = model->body_jntadr[body];
+  mjtNum* qpos = data->qpos + model->jnt_qposadr[j];
+  mjtNum* qvel = data->qvel + model->jnt_dofadr[j];
+  mju_copy3(qpos, pos);
+  mju_copy4(qpos + 3, quat);
+  mju_normalize4(qpos + 3);
+  // Free joint velocity: linear in the world frame, angular in the body frame
+  mjtNum inv[4];
+  mju_negQuat(inv, qpos + 3);
+  mju_copy3(qvel, linear);
+  mju_rotVecQuat(qvel + 3, angular, inv);
+  mj_forward(model, data);
 }
 
 bool is_position_actuator(const mjModel* model, int actuator)

@@ -20,8 +20,10 @@
 //   ros2 run mujoco_ros2_control mujoco_sim_server --ros-args -p world:=<world.xml> [-p integrator:=implicitfast]
 //       [-p real_time_factor:=1.0]
 //
-// Services (under the node name): spawn_entity, delete_entity, get_entities, get_entity_state,
-// get_simulator_features. Publishes /clock. Spawned entities are named "<name>/<element>" in the scene.
+// Services (under the node name): spawn_entity, delete_entity, get_entities, get_entity_state, set_entity_state,
+// reset_simulation, get_simulator_features. Publishes /clock. Spawned entities are named "<name>/<element>" in the
+// scene. The world's own free bodies (children of the world with a free joint) are entities too, by body name;
+// deleting one leaves it out of the scene until a reset with SCOPE_SPAWNED. Entity names may start with '/' (ignored).
 //
 // Joint exchange per entity (MujocoRemoteSystem is the ros2_control side), names without the entity prefix:
 //   ~/<entity>/joint_states    sensor_msgs/JointState, every physics step, sim-time stamp
@@ -43,6 +45,7 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,6 +60,8 @@
 #include <simulation_interfaces/srv/get_entities.hpp>
 #include <simulation_interfaces/srv/get_entity_state.hpp>
 #include <simulation_interfaces/srv/get_simulator_features.hpp>
+#include <simulation_interfaces/srv/reset_simulation.hpp>
+#include <simulation_interfaces/srv/set_entity_state.hpp>
 #include <simulation_interfaces/srv/spawn_entity.hpp>
 
 #include "mujoco_ros2_control/scene_builder.hpp"
@@ -105,6 +110,12 @@ public:
     state_srv_ = create_service<si::srv::GetEntityState>(
         "~/get_entity_state", std::bind(&MujocoSimServer::get_entity_state, this, _1, _2), rclcpp::ServicesQoS(),
         services_);
+    set_state_srv_ = create_service<si::srv::SetEntityState>(
+        "~/set_entity_state", std::bind(&MujocoSimServer::set_entity_state, this, _1, _2), rclcpp::ServicesQoS(),
+        services_);
+    reset_srv_ = create_service<si::srv::ResetSimulation>(
+        "~/reset_simulation", std::bind(&MujocoSimServer::reset_simulation, this, _1, _2), rclcpp::ServicesQoS(),
+        services_);
     features_srv_ = create_service<si::srv::GetSimulatorFeatures>(
         "~/get_simulator_features", std::bind(&MujocoSimServer::get_features, this, _1, _2), rclcpp::ServicesQoS(),
         services_);
@@ -139,6 +150,8 @@ private:
   {
     SceneEntity scene;
     std::string ns;
+    std::array<double, 3> spawn_pos{ { 0.0, 0.0, 0.0 } };  // scene pose at spawn, restored by a state reset
+    std::array<double, 4> spawn_quat{ { 1.0, 0.0, 0.0, 0.0 } };
   };
 
   // Joint exchange of one entity; joints are re-resolved on every rebuild
@@ -335,16 +348,20 @@ private:
     }
   }
 
-  // Swap in a scene with `entities`, carrying the running state; `spawned` start from their own keyframe
-  bool rebuild(const std::vector<Entity>& entities, const Entity* spawned, std::string& error)
+  // Swap in a scene with `entities` and without the `removed` world objects, carrying the running state; `spawned`
+  // starts from its own keyframe
+  bool rebuild(const std::vector<Entity>& entities, const Entity* spawned, const std::set<std::string>& removed,
+               std::string& error)
   {
+    SceneOptions options = options_;
+    options.removed_world_bodies = removed;
     std::vector<SceneEntity> scene;
     for (const auto& e : entities)
     {
       scene.push_back(e.scene);
     }
     const auto t0 = std::chrono::steady_clock::now();
-    mjModel* model = build_scene(world_spec_, scene, options_, error);  // the slow part, outside the sim lock
+    mjModel* model = build_scene(world_spec_, scene, options, error);  // the slow part, outside the sim lock
     if (!model)
     {
       return false;
@@ -385,6 +402,7 @@ private:
     model_ = model;
     data_ = data;
     entities_ = entities;
+    removed_ = removed;
     update_io();
     retired.camera = restart_cameras();
     reset_pacing_ = true;
@@ -424,6 +442,49 @@ private:
     return uri;
   }
 
+  // Entity names as given by clients: a leading '/' (a topic-like name) is ignored
+  static std::string bare(const std::string& name)
+  {
+    return name.rfind('/', 0) == 0 ? name.substr(1) : name;
+  }
+
+  // Body id of a free body of the world itself (not of a spawned entity) named `name`, or -1 (mutex_ held)
+  int world_object(const std::string& name) const
+  {
+    for (const auto& e : entities_)
+    {
+      if (name.rfind(entity_prefix(e.scene.name), 0) == 0)
+      {
+        return -1;
+      }
+    }
+    const int b = name.empty() ? -1 : mj_name2id(model_, mjOBJ_BODY, name.c_str());
+    return b > 0 && model_->body_parentid[b] == 0 && has_free_joint(model_, b) ? b : -1;
+  }
+
+  Entity* find(const std::string& name)
+  {
+    for (auto& e : entities_)
+    {
+      if (e.scene.name == name)
+      {
+        return &e;
+      }
+    }
+    return nullptr;
+  }
+
+  // A spawned entity or a world object has this name
+  bool taken(const std::string& name)
+  {
+    if (exists(name))
+    {
+      return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return world_object(name) >= 0;
+  }
+
   bool exists(const std::string& name) const
   {
     for (const auto& e : entities_)
@@ -442,26 +503,34 @@ private:
     auto fail = [&](uint8_t code, const std::string& msg) {
       res->result.result = code;
       res->result.error_message = msg;
-      RCLCPP_ERROR(get_logger(), "spawn '%s': %s", req->name.c_str(), msg.c_str());
+      // A taken name is routine (clients spawn-or-teleport); the rest are errors
+      if (code == si::srv::SpawnEntity::Response::NAME_NOT_UNIQUE)
+      {
+        RCLCPP_WARN(get_logger(), "spawn '%s': %s", req->name.c_str(), msg.c_str());
+      }
+      else
+      {
+        RCLCPP_ERROR(get_logger(), "spawn '%s': %s", req->name.c_str(), msg.c_str());
+      }
     };
     if (req->uri.empty() && req->resource_string.empty())
     {
       return fail(si::srv::SpawnEntity::Response::NO_RESOURCE, "uri and resource_string are both empty");
     }
-    std::string name = req->name;
+    std::string name = bare(req->name);
     // The name becomes a topic name token and the scene prefix
     if (!std::regex_match(name, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
     {
       return fail(si::srv::SpawnEntity::Response::NAME_INVALID, "name must match [A-Za-z_][A-Za-z0-9_]*");
     }
-    if (exists(name))
+    if (taken(name))
     {
       if (!req->allow_renaming)
       {
         return fail(si::srv::SpawnEntity::Response::NAME_NOT_UNIQUE, "an entity named '" + name + "' exists");
       }
       int n = 1;
-      while (exists(name + "_" + std::to_string(n)))
+      while (taken(name + "_" + std::to_string(n)))
       {
         ++n;
       }
@@ -498,10 +567,12 @@ private:
       return fail(si::srv::SpawnEntity::Response::RESOURCE_PARSE_ERROR, error);
     }
     entity.ns = req->entity_namespace.empty() ? "/" + name : req->entity_namespace;
+    entity.spawn_pos = entity.scene.pos;
+    entity.spawn_quat = entity.scene.quat;
 
     auto entities = entities_;
     entities.push_back(entity);
-    if (!rebuild(entities, &entities.back(), error))
+    if (!rebuild(entities, &entities.back(), removed_, error))
     {
       return fail(si::srv::SpawnEntity::Response::RESOURCE_PARSE_ERROR, error);
     }
@@ -515,29 +586,35 @@ private:
               std::shared_ptr<si::srv::DeleteEntity::Response> res)
   {
     std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
+    const std::string name = bare(req->entity);
     std::vector<Entity> entities;
     for (const auto& e : entities_)
     {
-      if (e.scene.name != req->entity)
+      if (e.scene.name != name)
       {
         entities.push_back(e);
       }
     }
+    auto removed = removed_;
     if (entities.size() == entities_.size())
     {
-      res->result.result = Result::RESULT_NOT_FOUND;
-      res->result.error_message = "no entity '" + req->entity + "'";
-      return;
+      if (!taken(name))
+      {
+        res->result.result = Result::RESULT_NOT_FOUND;
+        res->result.error_message = "no entity '" + name + "'";
+        return;
+      }
+      removed.insert(name);  // a world object
     }
     std::string error;
-    if (!rebuild(entities, nullptr, error))
+    if (!rebuild(entities, nullptr, removed, error))
     {
       res->result.result = Result::RESULT_OPERATION_FAILED;
       res->result.error_message = error;
       return;
     }
     res->result.result = Result::RESULT_OK;
-    RCLCPP_INFO(get_logger(), "Deleted '%s'", req->entity.c_str());
+    RCLCPP_INFO(get_logger(), "Deleted '%s'", name.c_str());
   }
 
   void get_entities(const std::shared_ptr<si::srv::GetEntities::Request> req,
@@ -554,6 +631,15 @@ private:
           res->entities.push_back(e.scene.name);
         }
       }
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const int b : free_bodies(model_))
+      {
+        const char* body = mj_id2name(model_, mjOBJ_BODY, b);
+        if (body && world_object(body) == b && std::regex_search(body, filter))
+        {
+          res->entities.push_back(body);
+        }
+      }
       res->result.result = Result::RESULT_OK;
     }
     catch (const std::regex_error& e)
@@ -568,11 +654,12 @@ private:
   {
     std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
-    const int body = exists(req->entity) ? entity_root_body(model_, req->entity) : -1;
+    const std::string name = bare(req->entity);
+    const int body = exists(name) ? entity_root_body(model_, name) : world_object(name);
     if (body < 0)
     {
       res->result.result = Result::RESULT_NOT_FOUND;
-      res->result.error_message = "no entity '" + req->entity + "'";
+      res->result.error_message = "no entity '" + name + "'";
       return;
     }
     auto& s = res->state;
@@ -596,11 +683,152 @@ private:
     res->result.result = Result::RESULT_OK;
   }
 
+  void set_entity_state(const std::shared_ptr<si::srv::SetEntityState::Request> req,
+                        std::shared_ptr<si::srv::SetEntityState::Response> res)
+  {
+    std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
+    const std::string name = bare(req->entity);
+    auto fail = [&](uint8_t code, const std::string& msg) {
+      res->result.result = code;
+      res->result.error_message = msg;
+      RCLCPP_ERROR(get_logger(), "set_entity_state '%s': %s", name.c_str(), msg.c_str());
+    };
+    const auto& st = req->state;
+    if (!st.header.frame_id.empty() && st.header.frame_id != "world")
+    {
+      return fail(Result::RESULT_OPERATION_FAILED, "state must be in 'world' (got '" + st.header.frame_id + "')");
+    }
+    const auto& o = st.pose.orientation;
+    const double qn = std::sqrt(o.w * o.w + o.x * o.x + o.y * o.y + o.z * o.z);
+    const std::array<double, 3> pos{ { st.pose.position.x, st.pose.position.y, st.pose.position.z } };
+    const std::array<double, 4> quat = qn < 1e-9 ? std::array<double, 4>{ { 1.0, 0.0, 0.0, 0.0 } } :
+                                                   std::array<double, 4>{ { o.w / qn, o.x / qn, o.y / qn, o.z / qn } };
+    const double lin[3] = { st.twist.linear.x, st.twist.linear.y, st.twist.linear.z };
+    const double ang[3] = { st.twist.angular.x, st.twist.angular.y, st.twist.angular.z };
+    const bool moving = lin[0] != 0.0 || lin[1] != 0.0 || lin[2] != 0.0 || ang[0] != 0.0 || ang[1] != 0.0 ||
+                        ang[2] != 0.0;
+    Entity* entity = find(name);
+    // A fixed entity moves by its scene pose (kept by later rebuilds); solved before the sim lock
+    SceneEntity placed;
+    std::string error;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const int body = entity ? entity_root_body(model_, name) : world_object(name);
+      if (body < 0)
+      {
+        return fail(Result::RESULT_NOT_FOUND, "no entity '" + name + "'");
+      }
+      if (has_free_joint(model_, body))
+      {
+        set_free_body_state(model_, data_, body, pos.data(), quat.data(), lin, ang);
+        res->result.result = Result::RESULT_OK;
+        return;
+      }
+    }
+    if (moving)
+    {
+      return fail(Result::RESULT_OPERATION_FAILED, "'" + name + "' is fixed to the world: twist must be zero");
+    }
+    placed = entity->scene;
+    if (!place_entity_root(placed, pos, quat, error))
+    {
+      return fail(Result::RESULT_OPERATION_FAILED, error);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int body = entity_root_body(model_, name);
+    mju_copy3(model_->body_pos + 3 * body, pos.data());
+    mju_copy4(model_->body_quat + 4 * body, quat.data());
+    // A mocap root (an anchored rig) is posed by mocap_pos / mocap_quat; body_pos only seeds them at a reset
+    if (const int mocap = model_->body_mocapid[body]; mocap >= 0)
+    {
+      mju_copy3(data_->mocap_pos + 3 * mocap, pos.data());
+      mju_copy4(data_->mocap_quat + 4 * mocap, quat.data());
+    }
+    mj_forward(model_, data_);
+    entity->scene.pos = placed.pos;
+    entity->scene.quat = placed.quat;
+    res->result.result = Result::RESULT_OK;
+  }
+
+  // SCOPE_SPAWNED deletes the spawned entities and brings deleted world objects back; SCOPE_STATE puts the world back to its initial state and each entity
+  // at its spawn pose and keyframe (sim time kept); SCOPE_TIME sets sim time to 0; SCOPE_DEFAULT = all
+  void reset_simulation(const std::shared_ptr<si::srv::ResetSimulation::Request> req,
+                        std::shared_ptr<si::srv::ResetSimulation::Response> res)
+  {
+    using Req = si::srv::ResetSimulation::Request;
+    std::lock_guard<std::mutex> rebuild_lock(rebuild_mutex_);
+    const uint8_t scope = req->scope == Req::SCOPE_DEFAULT ? Req::SCOPE_ALL : req->scope;
+    auto fail = [&](const std::string& msg) {
+      res->result.result = Result::RESULT_OPERATION_FAILED;
+      res->result.error_message = msg;
+      RCLCPP_ERROR(get_logger(), "reset_simulation: %s", msg.c_str());
+    };
+    std::string error;
+    std::vector<Entity> entities = (scope & Req::SCOPE_SPAWNED) ? std::vector<Entity>{} : entities_;
+    bool moved = false;
+    if (scope & Req::SCOPE_STATE)
+    {
+      for (auto& e : entities)
+      {
+        moved = moved || e.scene.pos != e.spawn_pos || e.scene.quat != e.spawn_quat;
+        e.scene.pos = e.spawn_pos;
+        e.scene.quat = e.spawn_quat;
+      }
+    }
+    const std::set<std::string> removed = (scope & Req::SCOPE_SPAWNED) ? std::set<std::string>{} : removed_;
+    if ((entities.size() != entities_.size() || removed != removed_ || moved) &&
+        !rebuild(entities, nullptr, removed, error))
+    {
+      return fail(error);
+    }
+    if (scope & Req::SCOPE_STATE)
+    {
+      // The reset state is made on fresh data outside the sim lock (keyframes compile each entity), then copied in;
+      // model_ only changes under rebuild_mutex_, held here
+      mjData* fresh = mj_makeData(model_);
+      if (!fresh)
+      {
+        return fail("could not allocate data");
+      }
+      mj_forward(model_, fresh);
+      for (const auto& e : entities_)
+      {
+        if (!apply_entity_keyframe(e.scene, model_, fresh, error))
+        {
+          mj_deleteData(fresh);
+          return fail(error);
+        }
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      fresh->time = data_->time;
+      mj_copyData(data_, model_, fresh);
+      mj_deleteData(fresh);
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (scope & Req::SCOPE_TIME)
+      {
+        data_->time = 0.0;
+      }
+      reset_pacing_ = true;
+    }
+    res->result.result = Result::RESULT_OK;
+    RCLCPP_INFO(get_logger(), "Reset (scope %u): %zu entities", static_cast<unsigned>(scope), entities_.size());
+  }
+
   void get_features(const std::shared_ptr<si::srv::GetSimulatorFeatures::Request>,
                     std::shared_ptr<si::srv::GetSimulatorFeatures::Response> res)
   {
     using F = si::msg::SimulatorFeatures;
-    res->features.features = { F::SPAWNING, F::DELETING, F::SPAWNING_RESOURCE_STRING, F::ENTITY_STATE_GETTING };
+    res->features.features = { F::SPAWNING,
+                               F::DELETING,
+                               F::SPAWNING_RESOURCE_STRING,
+                               F::ENTITY_STATE_GETTING,
+                               F::ENTITY_STATE_SETTING,
+                               F::SIMULATION_RESET,
+                               F::SIMULATION_RESET_TIME,
+                               F::SIMULATION_RESET_STATE,
+                               F::SIMULATION_RESET_SPAWNED };
     res->features.spawn_formats = { "mjcf" };
     res->features.custom_info = "mujoco_sim_server: spawned entities are named <name>/<element> in the scene";
   }
@@ -621,6 +849,7 @@ private:
   mjModel* model_{ nullptr };
   mjData* data_{ nullptr };
   std::vector<Entity> entities_;
+  std::set<std::string> removed_;  // deleted world objects
   std::map<std::string, EntityIo> io_;
   bool reset_pacing_{ true };
 
@@ -632,6 +861,8 @@ private:
   rclcpp::Service<si::srv::DeleteEntity>::SharedPtr delete_srv_;
   rclcpp::Service<si::srv::GetEntities>::SharedPtr entities_srv_;
   rclcpp::Service<si::srv::GetEntityState>::SharedPtr state_srv_;
+  rclcpp::Service<si::srv::SetEntityState>::SharedPtr set_state_srv_;
+  rclcpp::Service<si::srv::ResetSimulation>::SharedPtr reset_srv_;
   rclcpp::Service<si::srv::GetSimulatorFeatures>::SharedPtr features_srv_;
 };
 

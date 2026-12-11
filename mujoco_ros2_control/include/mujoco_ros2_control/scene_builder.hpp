@@ -18,6 +18,7 @@
 
 #include <array>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,8 @@ struct SceneOptions
 {
   /// Integrator for the whole scene ("" = the world's own): euler | rk4 | implicit | implicitfast
   std::string integrator;
+  /// Top-level bodies of the world left out of the scene (deleted world objects); unknown names are ignored
+  std::set<std::string> removed_world_bodies;
 };
 
 /// "<entity name>/": the prefix of every element of an entity in the scene.
@@ -100,6 +103,29 @@ bool apply_entity_keyframe(const SceneEntity& entity, const mjModel* model, mjDa
 
 /// Body id of the entity's root body (the first body of its MJCF), or -1.
 int entity_root_body(const mjModel* model, const std::string& entity_name);
+
+/// True when the body's first joint is a free joint (its pose lives in qpos).
+bool has_free_joint(const mjModel* model, int body);
+
+/// Children of the world body with a free joint (movable objects of the world or of entities), in body order.
+std::vector<int> free_bodies(const mjModel* model);
+
+/**
+ * @brief Set `entity.pos` / `entity.quat` so that its root body is at world pose (`pos`, `quat` w x y z) in the next
+ * build_scene (the inverse of the composition build_scene applies).
+ *
+ * @return false with `error` set when the MJCF cannot be loaded or has no body.
+ */
+bool place_entity_root(SceneEntity& entity, const std::array<double, 3>& pos, const std::array<double, 4>& quat,
+                       std::string& error);
+
+/**
+ * @brief Set the world pose and twist of a body with a free joint and run mj_forward.
+ *
+ * `linear` and `angular` are in the world frame (angular is converted to the free joint's body-frame velocity).
+ */
+void set_free_body_state(const mjModel* model, mjData* data, int body, const double pos[3], const double quat[4],
+                         const double linear[3], const double angular[3]);
 
 /// A hinge or slide joint of an entity, with the scene addresses needed to read and command it.
 struct EntityJoint

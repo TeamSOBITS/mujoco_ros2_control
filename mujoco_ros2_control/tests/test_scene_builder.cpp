@@ -318,3 +318,80 @@ TEST_F(SceneBuilderTest, IntegratorOverride)
 }
 
 }  // namespace
+
+// Root orientation given as euler (not quat): the spawn yaw still composes with it
+TEST_F(SceneBuilderTest, EulerRootComposesWithTheSpawnYaw)
+{
+  std::string xml = kBot;
+  const std::string from = "<body name=\"base\" pos=\"0 0 0.1\">";
+  xml.replace(xml.find(from), from.size(), "<body name=\"base\" pos=\"0 0 0.1\" euler=\"0 0 1\">");
+  SceneEntity a = bot("a", 0.0, 0.0, 0.5);
+  a.file = write("bot_euler.xml", xml.c_str());
+  rebuild({ a }, { a });
+  const int root = mujoco_ros2_control::entity_root_body(model_, "a");
+  const mjtNum* q = data_->xquat + 4 * root;
+  EXPECT_NEAR(2.0 * std::atan2(q[3], q[0]), 1.5, 1e-9);  // 0.5 spawn + 1.0 own
+}
+
+TEST_F(SceneBuilderTest, FreeBodiesAreTheWorldsAndEntitiesMovableRoots)
+{
+  const auto a = bot("a", 0.0, 0.0, 0.0);
+  rebuild({ a }, { a });
+  const auto bodies = mujoco_ros2_control::free_bodies(model_);
+  ASSERT_EQ(bodies.size(), 1u);  // the box; the bot's root is fixed
+  EXPECT_STREQ(mj_id2name(model_, mjOBJ_BODY, bodies[0]), "box");
+  EXPECT_TRUE(mujoco_ros2_control::has_free_joint(model_, bodies[0]));
+  EXPECT_FALSE(mujoco_ros2_control::has_free_joint(model_, mujoco_ros2_control::entity_root_body(model_, "a")));
+}
+
+TEST_F(SceneBuilderTest, PlacedRootLandsAtTheRequestedPoseAndKeepsItThroughRebuilds)
+{
+  auto a = bot("a", 1.0, 0.0, 0.3);
+  rebuild({ a }, { a });
+  std::string error;
+  const double yaw = -0.7;
+  ASSERT_TRUE(mujoco_ros2_control::place_entity_root(a, { { 2.0, -1.0, 0.4 } },
+                                                     { { std::cos(yaw / 2), 0.0, 0.0, std::sin(yaw / 2) } }, error))
+      << error;
+  rebuild({ a });
+  const int root = mujoco_ros2_control::entity_root_body(model_, "a");
+  EXPECT_NEAR(data_->xpos[3 * root + 0], 2.0, 1e-9);
+  EXPECT_NEAR(data_->xpos[3 * root + 1], -1.0, 1e-9);
+  EXPECT_NEAR(data_->xpos[3 * root + 2], 0.4, 1e-9);
+  const mjtNum* q = data_->xquat + 4 * root;
+  EXPECT_NEAR(2.0 * std::atan2(q[3], q[0]), yaw, 1e-9);
+  EXPECT_DOUBLE_EQ(qpos("a/slide"), 0.5);  // joints carried
+}
+
+TEST_F(SceneBuilderTest, FreeBodyStateIsSetInTheWorldFrame)
+{
+  rebuild({});
+  const int b = mj_name2id(model_, mjOBJ_BODY, "box");
+  const double pos[3] = { 0.5, 0.5, 1.0 };
+  const double quat[4] = { std::cos(M_PI / 4), 0.0, 0.0, std::sin(M_PI / 4) };  // yaw 90 deg
+  const double lin[3] = { 0.1, 0.0, 0.0 };
+  const double ang[3] = { 1.0, 0.0, 0.0 };  // about world x = body -y after the yaw
+  mujoco_ros2_control::set_free_body_state(model_, data_, b, pos, quat, lin, ang);
+  EXPECT_NEAR(data_->xpos[3 * b + 2], 1.0, 1e-9);
+  mjtNum vel[6];
+  mj_objectVelocity(model_, data_, mjOBJ_BODY, b, vel, 0);
+  EXPECT_NEAR(vel[0], 1.0, 1e-9);
+  EXPECT_NEAR(vel[1], 0.0, 1e-9);
+  EXPECT_NEAR(vel[3], 0.1, 1e-9);
+}
+
+TEST_F(SceneBuilderTest, RemovedWorldBodiesAreLeftOutAndComeBack)
+{
+  const auto a = bot("a", 0.0, 0.0, 0.0);
+  rebuild({ a }, { a });
+  step(10);
+  const double slide = qpos("a/slide");
+  options_.removed_world_bodies = { "box", "not_a_body" };
+  rebuild({ a });
+  EXPECT_LT(mj_name2id(model_, mjOBJ_BODY, "box"), 0);
+  EXPECT_DOUBLE_EQ(qpos("a/slide"), slide);  // the rest carried
+  options_.removed_world_bodies.clear();
+  rebuild({ a });
+  EXPECT_GE(mj_name2id(model_, mjOBJ_BODY, "box"), 0);
+  EXPECT_NEAR(box()[0], 1.0, 1e-9);  // back at its world pose
+}
