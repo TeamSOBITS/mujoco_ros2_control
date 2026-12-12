@@ -32,7 +32,8 @@
 //   ~/<entity>/joint_commands  sensor_msgs/JointState: position -> ctrl of the joint's position actuators,
 //                              velocity -> its velocity actuators; NaN or a missing array leaves them as they are
 // Ground truth per entity at ground_truth_rate Hz (0: off): <ns>/mujoco/ground_truth nav_msgs/Odometry, frame world,
-// child = the root body (e.g. base_footprint), twist in the child frame (zero for a fixed or mocap root).
+// child = the entity's model frame as in get_entity_state (its root body if there, else base_footprint, merged into
+// it), twist in the child frame (zero for a fixed or mocap root).
 //
 // Cameras of spawned entities are rendered by mujoco_ros2_control_plugins/CameraPlugin at camera_rate Hz (0: off):
 // <ns>/<cam>/color/image_raw, <ns>/<cam>/color/camera_info, <ns>/<cam>/depth/image_float with frame
@@ -190,6 +191,8 @@ private:
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub;
     int root{ -1 };     // root body
     int root_dof{ -1 };  // its free joint's first dof, -1 if fixed
+    std::array<double, 3> root_pos{ { 0.0, 0.0, 0.0 } };  // root body in the model frame (Entity::root_pos)
+    std::array<double, 4> root_quat{ { 1.0, 0.0, 0.0, 0.0 } };
     double next_odom{ 0.0 };
     nav_msgs::msg::Odometry odom;
   };
@@ -268,8 +271,10 @@ private:
       io.next_odom = data_->time + 1.0 / ground_truth_rate_;
       auto& o = io.odom;
       o.header.stamp = stamp;
-      const double* p = data_->xpos + 3 * io.root;
-      const double* q = data_->xquat + 4 * io.root;
+      // the model frame's pose; its velocity from the root body's (a rigid offset)
+      mjtNum p[3], q[4], frame_mat[9], w[3] = { 0.0, 0.0, 0.0 }, v[3] = { 0.0, 0.0, 0.0 }, arm[3], spin[3];
+      body_to_frame(io.root_pos.data(), io.root_quat.data(), data_->xpos + 3 * io.root, data_->xquat + 4 * io.root, p,
+                    q);
       o.pose.pose.position.x = p[0];
       o.pose.pose.position.y = p[1];
       o.pose.pose.position.z = p[2];
@@ -281,9 +286,14 @@ private:
       double angular[3] = { 0.0, 0.0, 0.0 };
       if (io.root_dof >= 0)
       {
-        // Free joint: linear velocity in the world frame, angular in the body frame
-        mju_mulMatTVec3(linear, data_->xmat + 9 * io.root, data_->qvel + io.root_dof);
-        mju_copy3(angular, data_->qvel + io.root_dof + 3);
+        // Free joint: linear velocity of the body origin in the world frame, angular in the body frame
+        mju_mulMatVec3(w, data_->xmat + 9 * io.root, data_->qvel + io.root_dof + 3);
+        mju_sub3(arm, p, data_->xpos + 3 * io.root);
+        mju_cross(spin, w, arm);
+        mju_add3(v, data_->qvel + io.root_dof, spin);
+        mju_quat2Mat(frame_mat, q);
+        mju_mulMatTVec3(linear, frame_mat, v);
+        mju_mulMatTVec3(angular, frame_mat, w);
       }
       o.twist.twist.linear.x = linear[0];
       o.twist.twist.linear.y = linear[1];
@@ -507,11 +517,15 @@ private:
       {
         io.odom_pub = create_publisher<nav_msgs::msg::Odometry>(e.ns + "/mujoco/ground_truth", 10);
       }
+      io.root_pos = e.root_pos;
+      io.root_quat = e.root_quat;
       io.odom.header.frame_id = "world";
       if (io.root >= 0)
       {
+        const bool at_frame = e.root_pos == std::array<double, 3>{ { 0.0, 0.0, 0.0 } } &&
+                              e.root_quat == std::array<double, 4>{ { 1.0, 0.0, 0.0, 0.0 } };
         const std::string root = mj_id2name(model_, mjOBJ_BODY, io.root);
-        io.odom.child_frame_id = root.substr(entity_prefix(name).size());
+        io.odom.child_frame_id = at_frame ? root.substr(entity_prefix(name).size()) : "base_footprint";
       }
       io.msg.position.assign(io.joints.size(), 0.0);
       io.msg.velocity.assign(io.joints.size(), 0.0);
