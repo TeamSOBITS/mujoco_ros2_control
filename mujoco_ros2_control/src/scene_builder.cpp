@@ -61,6 +61,30 @@ SpecPtr copy_or_parse(const SceneEntity& entity, std::string& error)
   return copy;
 }
 
+// Every position actuator (joint transmission, affine bias with a position term) without dynamics of its own follows
+// its target through an exact first-order filter of time constant tau
+void filter_position_targets(mjSpec* spec, double tau)
+{
+  for (mjsElement* e = mjs_firstElement(spec, mjOBJ_ACTUATOR); e; e = mjs_nextElement(spec, e))
+  {
+    mjsActuator* a = mjs_asActuator(e);
+    if (a->trntype == mjTRN_JOINT && a->biastype == mjBIAS_AFFINE && a->biasprm[1] != 0 && a->dyntype == mjDYN_NONE)
+    {
+      a->dyntype = mjDYN_FILTEREXACT;
+      a->dynprm[0] = tau;
+    }
+  }
+}
+
+// A command filter's state at its actuator's control: a new target starts from where the actuator already holds
+void settle_filter(const mjModel* model, mjData* data, int actuator)
+{
+  if (model->actuator_dyntype[actuator] == mjDYN_FILTEREXACT && model->actuator_actnum[actuator] == 1)
+  {
+    data->act[model->actuator_actadr[actuator]] = data->ctrl[actuator];
+  }
+}
+
 // The entity's root body (first body of its MJCF) and its own orientation as a quaternion; euler / axisangle / ...
 // are resolved and the root switched to quat, so a composed quat is what compiles
 mjsBody* root_body(mjSpec* spec, const std::string& entity_name, double quat[4], std::string& error)
@@ -207,6 +231,10 @@ mjModel* build_scene(const SpecHandle& world_spec, const std::vector<SceneEntity
     {
       return nullptr;
     }
+    if (options.command_filter > 0.0)
+    {
+      filter_position_targets(spec.get(), options.command_filter);
+    }
     // Keyframes are sized for the entity alone; apply_entity_keyframe sets them in the scene instead
     for (mjsElement* key = mjs_firstElement(spec.get(), mjOBJ_KEY); key; key = mjs_firstElement(spec.get(), mjOBJ_KEY))
     {
@@ -291,6 +319,10 @@ mjData* carry_state(const mjModel* old_model, const mjData* old_data, const mjMo
       {
         mju_copy(data->act + new_model->actuator_actadr[a], old_data->act + old_model->actuator_actadr[old_a], n);
       }
+      else
+      {
+        settle_filter(new_model, data, a);
+      }
     }
 
     for (int b = 0; b < new_model->nbody; b++)
@@ -360,6 +392,7 @@ bool apply_entity_keyframe(const SceneEntity& entity, const mjModel* model, mjDa
     // every other actuator takes the keyframe's own ctrl
     data->ctrl[scene_a] = is_position_actuator(own.get(), a) ? key_qpos[own->jnt_qposadr[own->actuator_trnid[2 * a]]] :
                                                                 own->key_ctrl[key * own->nu + a];
+    settle_filter(model, data, scene_a);
   }
   mj_forward(model, data);
   return true;

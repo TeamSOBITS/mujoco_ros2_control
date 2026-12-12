@@ -62,6 +62,9 @@ struct SceneOptions
   std::string integrator;
   /// Top-level bodies of the world left out of the scene (deleted world objects); unknown names are ignored
   std::set<std::string> removed_world_bodies;
+  /// Time constant [s] of a first-order filter on the target of every entity position actuator without dynamics
+  /// (0 = none). Remote commands arrive in irregular steps; a servo does not jump to each new target either.
+  double command_filter{ 0.0 };
 };
 
 /// "<entity name>/": the prefix of every element of an entity in the scene.
@@ -86,7 +89,8 @@ mjModel* build_scene(const SpecHandle& world, const std::vector<SceneEntity>& en
  * @brief New data for `new_model` carrying the state of (`old_model`, `old_data`) by name.
  *
  * Copies time, joint positions and velocities (joints matched by name, unnamed ones by body name and index),
- * actuator controls and activations, and mocap poses; elements without a match keep the new model's defaults.
+ * actuator controls and activations, and mocap poses; elements without a match keep the new model's defaults, except
+ * a command filter's state, which starts at its actuator's control.
  * A null `old_data` gives fresh data. Runs mj_forward. The caller owns the result.
  */
 mjData* carry_state(const mjModel* old_model, const mjData* old_data, const mjModel* new_model);
@@ -95,7 +99,8 @@ mjData* carry_state(const mjModel* old_model, const mjData* old_data, const mjMo
  * @brief Apply the entity's own keyframe (`entity.keyframe` in its MJCF) to its joints and position actuators.
  *
  * Hinge and slide joints take the keyframe position; actuators take the keyframe position of the joint they drive,
- * so position actuators hold the pose. Free and ball joints keep their spawn pose. Runs mj_forward.
+ * so position actuators hold the pose (a command filter's state starts there too). Free and ball joints keep their
+ * spawn pose. Runs mj_forward.
  *
  * @return false with `error` set when the MJCF cannot be loaded; true (and nothing changes) when it has no such key.
  */

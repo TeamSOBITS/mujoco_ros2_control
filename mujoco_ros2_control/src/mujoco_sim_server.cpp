@@ -18,6 +18,7 @@
 // so a world can be started first and robots added later, as in Gazebo and Isaac Sim.
 //
 //   ros2 run mujoco_ros2_control mujoco_sim_server --ros-args -p world:=<world.xml> [-p integrator:=implicitfast]
+//     [-p command_filter:=0.02]   (s; first-order filter on every entity position target, 0 = none)
 //       [-p real_time_factor:=1.0]
 //
 // Services (under the node name): spawn_entity, delete_entity, get_entities, get_entity_state, set_entity_state,
@@ -92,6 +93,7 @@ public:
   {
     world_ = declare_parameter<std::string>("world", "");
     options_.integrator = declare_parameter<std::string>("integrator", "");
+    options_.command_filter = declare_parameter<double>("command_filter", 0.0);
     real_time_factor_ = declare_parameter<double>("real_time_factor", 1.0);
     camera_rate_ = declare_parameter<double>("camera_rate", 30.0);
     ground_truth_rate_ = declare_parameter<double>("ground_truth_rate", 100.0);

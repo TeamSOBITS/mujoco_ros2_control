@@ -321,6 +321,31 @@ TEST_F(SceneBuilderTest, IntegratorOverride)
   EXPECT_EQ(model_->opt.integrator, mjINT_IMPLICITFAST);
 }
 
+TEST_F(SceneBuilderTest, CommandFilterSmoothsPositionTargets)
+{
+  options_.command_filter = 0.02;
+  const auto a = bot("a", 0.0, 0.0, 0.0);
+  rebuild({ a }, { a });
+  const int pos = mj_name2id(model_, mjOBJ_ACTUATOR, "a/slide_pos");
+  const int motor = mj_name2id(model_, mjOBJ_ACTUATOR, "a/hinge_motor");
+  const int vel = mj_name2id(model_, mjOBJ_ACTUATOR, "a/hinge_vel");
+  EXPECT_EQ(model_->actuator_dyntype[pos], mjDYN_FILTEREXACT);
+  EXPECT_EQ(model_->actuator_dyntype[motor], mjDYN_NONE);  // only position actuators
+  EXPECT_EQ(model_->actuator_dyntype[vel], mjDYN_NONE);
+  // the filter starts at the keyframe target, so the spawned pose is held without a transient
+  EXPECT_DOUBLE_EQ(data_->act[model_->actuator_actadr[pos]], 0.5);
+  // a step to 0.9 reaches 1 - 1/e of the way after one time constant (10 steps of 2 ms)
+  data_->ctrl[pos] = 0.9;
+  step(10);
+  EXPECT_NEAR(data_->act[model_->actuator_actadr[pos]], 0.5 + 0.4 * (1 - std::exp(-1.0)), 0.01);
+  // a rebuild keeps the filter state; a respawn of another entity starts its own at its keyframe
+  const double held = data_->act[model_->actuator_actadr[pos]];
+  const auto b = bot("b", 1.0, 0.0, 0.0);
+  rebuild({ a, b }, { b });
+  EXPECT_DOUBLE_EQ(data_->act[model_->actuator_actadr[mj_name2id(model_, mjOBJ_ACTUATOR, "a/slide_pos")]], held);
+  EXPECT_DOUBLE_EQ(data_->act[model_->actuator_actadr[mj_name2id(model_, mjOBJ_ACTUATOR, "b/slide_pos")]], 0.5);
+}
+
 }  // namespace
 
 // Root orientation given as euler (not quat): the spawn yaw still composes with it
