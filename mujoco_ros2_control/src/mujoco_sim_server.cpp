@@ -50,7 +50,8 @@
 //   frame_pose  "x y z qw qx qy qz", the world pose of the targets' frame when their frame_id is not world / empty
 //   frequency   [Hz] and damping (ratio) of the mass-normalized PD (defaults 10, 1)
 //   max_force   [N] and max_torque [N m]: clamp of the PD wrench (defaults 50, 5); gravity is compensated on top
-//   tf          true (default): world -> <root body> on /tf at ground_truth_rate
+//   tf          true (default): <tf_frame> -> <root body> on /tf at ground_truth_rate
+//   tf_frame    parent frame of that transform (default world; another frame is the one at frame_pose)
 // A free root gets the clamped wrench (xfrc_applied) every physics step, a mocap root is put at the target; with no
 // target yet, or after a set_entity_state / reset, the root holds where it is.
 
@@ -204,6 +205,7 @@ private:
     std::array<double, 4> frame_quat{ { 1.0, 0.0, 0.0, 0.0 } };
     double frequency{ 10.0 }, damping{ 1.0 }, max_force{ 50.0 }, max_torque{ 5.0 };
     bool tf{ true };
+    std::string tf_frame{ "world" };
     bool has_target{ false };
     std::array<double, 3> pos{ { 0.0, 0.0, 0.0 } };
     std::array<double, 4> quat{ { 1.0, 0.0, 0.0, 0.0 } };
@@ -427,6 +429,7 @@ private:
     d->max_force = std::stod(text("max_force", "50"));
     d->max_torque = std::stod(text("max_torque", "5"));
     d->tf = text("tf", "true") == "true";
+    d->tf_frame = text("tf_frame", "world");
     const std::string frame = text("frame_pose", "");
     if (!frame.empty())
     {
@@ -473,10 +476,22 @@ private:
         }
         geometry_msgs::msg::TransformStamped t;
         t.header.stamp = stamp;
-        t.header.frame_id = "world";
+        t.header.frame_id = io.drive->tf_frame;
         t.child_frame_id = io.drive->child;
-        const mjtNum* x = data_->xpos + 3 * io.root;
-        const mjtNum* q = data_->xquat + 4 * io.root;
+        mjtNum x[3], q[4];
+        mju_copy3(x, data_->xpos + 3 * io.root);
+        mju_copy4(q, data_->xquat + 4 * io.root);
+        if (io.drive->tf_frame != "world")  // the root in the frame at frame_pose
+        {
+          const auto& d = *io.drive;
+          mjtNum inv[4], rel[3];
+          mju_negQuat(inv, d.frame_quat.data());
+          mju_sub3(rel, x, d.frame_pos.data());
+          mju_rotVecQuat(x, rel, inv);
+          mjtNum world_q[4];
+          mju_copy4(world_q, q);
+          mju_mulQuat(q, inv, world_q);
+        }
         t.transform.translation.x = x[0];
         t.transform.translation.y = x[1];
         t.transform.translation.z = x[2];
