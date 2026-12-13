@@ -20,7 +20,7 @@
 //
 //   <hardware>
 //     <plugin>mujoco_ros2_control/SimEntitySystem</plugin>
-//     <param name="entity">yubi_floating</param>           <!-- the SpawnEntity name -->
+//     <param name="entity">sobit_home</param>              <!-- the SpawnEntity name -->
 //     <param name="server">/mujoco_sim_server</param>      <!-- optional; /isaac_sim for Isaac Sim -->
 //     <param name="state_timeout">30.0</param>             <!-- s to wait for the entity at configure; optional -->
 //   </hardware>
