@@ -6,12 +6,12 @@
             Hardware interface that wraps a MuJoCo model simulation, based on upstream simulate libraries.
         </description>
     </class>
-    <class name="mujoco_ros2_control/MujocoRemoteSystem"
-        type="mujoco_ros2_control::MujocoRemoteSystem"
+    <class name="mujoco_ros2_control/SimEntitySystem"
+        type="mujoco_ros2_control::SimEntitySystem"
         base_class_type="hardware_interface::SystemInterface">
         <description>
-            Hardware interface for a robot spawned into a running mujoco_sim_server (joint states and position
-            commands over the server's per-entity topics).
+            Hardware interface for an entity of a running simulator (mujoco_sim_server or the Isaac runner): joint
+            states and commands over the simulator's per-entity topics.
         </description>
     </class>
 </library>

@@ -62,7 +62,7 @@ add_library(mujoco_ros2_control SHARED
     src/mujoco_simulation.cpp
     src/mujoco_system_interface.cpp
     src/scene_builder.cpp
-    src/mujoco_remote_system.cpp
+    src/sim_entity_system.cpp
 )
 set_compiler_options()
 export_windows_symbols()

@@ -14,13 +14,14 @@
  * limitations under the License.
  */
 
-// ros2_control hardware for a robot spawned into a running mujoco_sim_server: joint states come from and commands
-// go to the server's per-entity topics, so the controller_manager runs in the robot's own process.
+// ros2_control hardware for an entity of a running simulator that serves the per-entity joint topics: joint states
+// come from and commands go to <server>/<entity>/joint_states | joint_commands (sensor_msgs/JointState), so the
+// controller_manager runs in the robot's own process. Served by mujoco_sim_server and the Isaac runner (/isaac_sim).
 //
 //   <hardware>
-//     <plugin>mujoco_ros2_control/MujocoRemoteSystem</plugin>
+//     <plugin>mujoco_ros2_control/SimEntitySystem</plugin>
 //     <param name="entity">yubi_floating</param>           <!-- the SpawnEntity name -->
-//     <param name="server">/mujoco_sim_server</param>      <!-- optional -->
+//     <param name="server">/mujoco_sim_server</param>      <!-- optional; /isaac_sim for Isaac Sim -->
 //     <param name="state_timeout">30.0</param>             <!-- s to wait for the entity at configure; optional -->
 //   </hardware>
 //
@@ -50,10 +51,10 @@ namespace mujoco_ros2_control
 using hardware_interface::CallbackReturn;
 using hardware_interface::return_type;
 
-class MujocoRemoteSystem : public hardware_interface::SystemInterface
+class SimEntitySystem : public hardware_interface::SystemInterface
 {
 public:
-  ~MujocoRemoteSystem() override
+  ~SimEntitySystem() override
   {
     stop_node();
   }
@@ -350,4 +351,4 @@ private:
 
 }  // namespace mujoco_ros2_control
 
-PLUGINLIB_EXPORT_CLASS(mujoco_ros2_control::MujocoRemoteSystem, hardware_interface::SystemInterface)
+PLUGINLIB_EXPORT_CLASS(mujoco_ros2_control::SimEntitySystem, hardware_interface::SystemInterface)

@@ -27,7 +27,7 @@
 // world with a free joint) are entities too, by body name; deleting one, or a fixed top-level body (furniture),
 // leaves it out of the scene until a reset with SCOPE_SPAWNED. Entity names may start with '/' (ignored).
 //
-// Joint exchange per entity (MujocoRemoteSystem is the ros2_control side), names without the entity prefix:
+// Joint exchange per entity (SimEntitySystem is the ros2_control side), names without the entity prefix:
 //   ~/<entity>/joint_states    sensor_msgs/JointState, every physics step, sim-time stamp
 //                              (position, velocity, effort = actuator force on the joint)
 //   ~/<entity>/joint_commands  sensor_msgs/JointState: position -> ctrl of the joint's position actuators,
