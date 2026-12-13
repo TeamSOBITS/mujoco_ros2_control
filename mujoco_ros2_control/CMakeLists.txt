@@ -24,6 +24,7 @@ find_package(rosgraph_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(simulation_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(tf2_msgs REQUIRED)
 find_package(mujoco_ros2_control_msgs REQUIRED)
 find_package(mujoco_ros2_control_plugins REQUIRED)
 find_package(Threads REQUIRED)
@@ -154,9 +155,11 @@ target_link_libraries(mujoco_sim_server PUBLIC
   mujoco_ros2_control
   rclcpp::rclcpp
   ament_index_cpp::ament_index_cpp
+  ${geometry_msgs_TARGETS}
   ${nav_msgs_TARGETS}
   ${rosgraph_msgs_TARGETS}
   ${simulation_interfaces_TARGETS}
+  ${tf2_msgs_TARGETS}
 )
 # libmujoco lives in mujoco_vendor's opt/ directory: keep the linked library directories in the install rpath
 set_target_properties(mujoco_sim_server PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)

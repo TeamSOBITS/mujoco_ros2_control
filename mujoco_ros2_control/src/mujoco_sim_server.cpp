@@ -44,9 +44,19 @@
 // Lidars (MJCF mujoco.plugin.lidar sensors) of spawned entities are published by
 // mujoco_ros2_control_plugins/Mujoco3dLidarPlugin: <ns>/<sensor>/scan (2-D) or /points (3-D), frame = the sensor's
 // site; override before spawning with mujoco_plugins.lidars.<entity>/<sensor>.{frame_name,topic}.
+//
+// Pose drive of an entity's root body, set before spawning with mujoco_plugins.pose_drives.<entity>.<key> (strings):
+//   topic       geometry_msgs/PoseStamped target of the root body (relative: under the entity namespace); unset = none
+//   frame_pose  "x y z qw qx qy qz", the world pose of the targets' frame when their frame_id is not world / empty
+//   frequency   [Hz] and damping (ratio) of the mass-normalized PD (defaults 10, 1)
+//   max_force   [N] and max_torque [N m]: clamp of the PD wrench (defaults 50, 5); gravity is compensated on top
+//   tf          true (default): world -> <root body> on /tf at ground_truth_rate
+// A free root gets the clamped wrench (xfrc_applied) every physics step, a mocap root is put at the target; with no
+// target yet, or after a set_entity_state / reset, the root holds where it is.
 
 #include <malloc.h>
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -55,6 +65,7 @@
 #include <mutex>
 #include <regex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -62,6 +73,7 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <pluginlib/class_loader.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rosgraph_msgs/msg/clock.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -75,6 +87,7 @@
 #include <simulation_interfaces/srv/reset_simulation.hpp>
 #include <simulation_interfaces/srv/set_entity_state.hpp>
 #include <simulation_interfaces/srv/spawn_entity.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 #include "mujoco_ros2_control/scene_builder.hpp"
 #include "mujoco_ros2_control_plugins/mujoco_ros2_control_plugins_base.hpp"
@@ -114,6 +127,7 @@ public:
                 static_cast<int>(model_->nbody), model_->opt.timestep);
 
     clock_pub_ = create_publisher<rosgraph_msgs::msg::Clock>("/clock", rclcpp::ClockQoS());
+    tf_pub_ = create_publisher<tf2_msgs::msg::TFMessage>("/tf", rclcpp::QoS(100));
     services_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     using namespace std::placeholders;
     spawn_srv_ = create_service<si::srv::SpawnEntity>("~/spawn_entity", std::bind(&MujocoSimServer::spawn, this, _1, _2),
@@ -182,6 +196,20 @@ private:
     std::array<double, 4> root_quat{ { 1.0, 0.0, 0.0, 0.0 } };
   };
 
+  // Pose drive of an entity's root body (header comment); the target is kept in the world frame
+  struct PoseDrive
+  {
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr sub;
+    std::array<double, 3> frame_pos{ { 0.0, 0.0, 0.0 } };
+    std::array<double, 4> frame_quat{ { 1.0, 0.0, 0.0, 0.0 } };
+    double frequency{ 10.0 }, damping{ 1.0 }, max_force{ 50.0 }, max_torque{ 5.0 };
+    bool tf{ true };
+    bool has_target{ false };
+    std::array<double, 3> pos{ { 0.0, 0.0, 0.0 } };
+    std::array<double, 4> quat{ { 1.0, 0.0, 0.0, 0.0 } };
+    std::string child;  // root body name without the entity prefix
+  };
+
   // Joint exchange of one entity; joints are re-resolved on every rebuild
   struct EntityIo
   {
@@ -197,6 +225,7 @@ private:
     std::array<double, 4> root_quat{ { 1.0, 0.0, 0.0, 0.0 } };
     double next_odom{ 0.0 };
     nav_msgs::msg::Odometry odom;
+    std::unique_ptr<PoseDrive> drive;
   };
 
   // Steps in real time (times real_time_factor); publishes /clock after each step
@@ -231,6 +260,7 @@ private:
         int steps = 0;
         while (!paused_ && data_->time < target && steps < 50)
         {
+          apply_pose_drives();
           mj_step(model_, data_);
           ++steps;
           publish_clock();
@@ -257,6 +287,173 @@ private:
     clock_pub_->publish(msg);
   }
 
+  // Clamped PD wrench (free root) or the target pose (mocap root) of every pose drive; call before mj_step
+  void apply_pose_drives()
+  {
+    for (auto& [name, io] : io_)
+    {
+      if (!io.drive || io.root < 0)
+      {
+        continue;
+      }
+      auto& d = *io.drive;
+      const int b = io.root;
+      if (!d.has_target)
+      {
+        mju_copy3(d.pos.data(), data_->xpos + 3 * b);
+        mju_copy4(d.quat.data(), data_->xquat + 4 * b);
+        d.has_target = true;
+      }
+      if (const int mocap = model_->body_mocapid[b]; mocap >= 0)
+      {
+        mju_copy3(data_->mocap_pos + 3 * mocap, d.pos.data());
+        mju_copy4(data_->mocap_quat + 4 * mocap, d.quat.data());
+        continue;
+      }
+      if (io.root_dof < 0)
+      {
+        continue;
+      }
+      const int dof = io.root_dof;
+      const double w = 2.0 * mjPI * d.frequency, kp = w * w, kd = 2.0 * d.damping * w;
+      const double mass = model_->body_subtreemass[b];
+      // composite inertia of the subtree (the hand with its fingers) about its centre of mass, world axes, last step
+      const mjtNum* crb = data_->crb + 10 * b;
+      mjtNum force[3], err_local[3], err[3], spin[3], torque[3];
+      for (int i = 0; i < 3; i++)
+      {
+        force[i] = mass * (kp * (d.pos[i] - data_->xpos[3 * b + i]) - kd * data_->qvel[dof + i]);
+      }
+      // rotation error and angular velocity in the world frame: quat(target) = quat(body) * exp(err_local)
+      mju_subQuat(err_local, d.quat.data(), data_->xquat + 4 * b);
+      mju_rotVecQuat(err, err_local, data_->xquat + 4 * b);
+      mju_mulMatVec3(spin, data_->xmat + 9 * b, data_->qvel + dof + 3);
+      for (int i = 0; i < 3; i++)
+      {
+        const double inertia = crb[i] > 0.0 ? crb[i] : 1e-4;
+        torque[i] = inertia * (kp * err[i] - kd * spin[i]);
+      }
+      for (auto [v, limit] : { std::pair<mjtNum*, double>{ force, d.max_force }, { torque, d.max_torque } })
+      {
+        const double n = mju_norm3(v);
+        if (n > limit && n > 0.0)
+        {
+          mju_scl3(v, v, limit / n);
+        }
+      }
+      // gravity of the subtree, applied at the root's centre of mass: its moment about the subtree's
+      mjtNum weight[3], arm[3], moment[3];
+      mju_scl3(weight, model_->opt.gravity, -mass);
+      mju_sub3(arm, data_->subtree_com + 3 * b, data_->xipos + 3 * b);
+      mju_cross(moment, arm, weight);
+      mjtNum* f = data_->xfrc_applied + 6 * b;
+      mju_add3(f, force, weight);
+      mju_add3(f + 3, torque, moment);
+    }
+  }
+
+  // A teleported / reset entity's drive holds the new pose until the next target (mutex_ held)
+  void hold_pose_drive(const std::string& entity)
+  {
+    const auto io = io_.find(entity);
+    if (io != io_.end() && io->second.drive)
+    {
+      io->second.drive->has_target = false;
+    }
+  }
+
+  void on_pose_target(const std::string& entity, const geometry_msgs::msg::PoseStamped& msg)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto io = io_.find(entity);
+    if (io == io_.end() || !io->second.drive)
+    {
+      return;
+    }
+    auto& d = *io->second.drive;
+    const auto& o = msg.pose.orientation;
+    const double qn = std::sqrt(o.w * o.w + o.x * o.x + o.y * o.y + o.z * o.z);
+    if (qn < 1e-9 || !std::isfinite(qn) || !std::isfinite(msg.pose.position.x) ||
+        !std::isfinite(msg.pose.position.y) || !std::isfinite(msg.pose.position.z))
+    {
+      return;
+    }
+    const mjtNum pos[3] = { msg.pose.position.x, msg.pose.position.y, msg.pose.position.z };
+    const mjtNum quat[4] = { o.w / qn, o.x / qn, o.y / qn, o.z / qn };
+    const auto& frame = msg.header.frame_id;
+    if (frame.empty() || frame == "world")
+    {
+      mju_copy3(d.pos.data(), pos);
+      mju_copy4(d.quat.data(), quat);
+    }
+    else
+    {
+      mjtNum rotated[3];
+      mju_rotVecQuat(rotated, pos, d.frame_quat.data());
+      mju_add3(d.pos.data(), rotated, d.frame_pos.data());
+      mju_mulQuat(d.quat.data(), d.frame_quat.data(), quat);
+    }
+    d.has_target = true;
+  }
+
+  // The pose drive of a newly spawned entity from its mujoco_plugins.pose_drives.<entity>.* parameters, or null
+  std::unique_ptr<PoseDrive> make_pose_drive(const Entity& e)
+  {
+    const std::string p = "mujoco_plugins.pose_drives." + e.scene.name + ".";
+    const auto text = [&](const std::string& key, const std::string& fallback) {
+      if (!has_parameter(p + key))
+      {
+        return fallback;
+      }
+      const auto v = get_parameter(p + key);
+      switch (v.get_type())
+      {
+        case rclcpp::ParameterType::PARAMETER_STRING:
+          return v.as_string();
+        case rclcpp::ParameterType::PARAMETER_BOOL:
+          return std::string(v.as_bool() ? "true" : "false");
+        default:
+          return v.value_to_string();
+      }
+    };
+    const std::string topic = text("topic", "");
+    if (topic.empty())
+    {
+      return nullptr;
+    }
+    auto d = std::make_unique<PoseDrive>();
+    d->frequency = std::stod(text("frequency", "10"));
+    d->damping = std::stod(text("damping", "1"));
+    d->max_force = std::stod(text("max_force", "50"));
+    d->max_torque = std::stod(text("max_torque", "5"));
+    d->tf = text("tf", "true") == "true";
+    const std::string frame = text("frame_pose", "");
+    if (!frame.empty())
+    {
+      std::istringstream in(frame);
+      std::array<double, 7> v{};
+      for (auto& x : v)
+      {
+        if (!(in >> x))
+        {
+          throw std::runtime_error(p + "frame_pose must be 'x y z qw qx qy qz'");
+        }
+      }
+      d->frame_pos = { { v[0], v[1], v[2] } };
+      mjtNum q[4] = { v[3], v[4], v[5], v[6] };
+      mju_normalize4(q);
+      d->frame_quat = { { q[0], q[1], q[2], q[3] } };
+    }
+    const std::string resolved = topic[0] == '/' ? topic : (e.ns == "/" ? "" : e.ns) + "/" + topic;
+    const std::string name = e.scene.name;
+    d->sub = create_subscription<geometry_msgs::msg::PoseStamped>(
+        resolved, rclcpp::SensorDataQoS(),
+        [this, name](const geometry_msgs::msg::PoseStamped& msg) { on_pose_target(name, msg); });
+    RCLCPP_INFO(get_logger(), "Pose drive of '%s' on %s (%.1f Hz, %.0f N, %.1f N m)", name.c_str(), resolved.c_str(),
+                d->frequency, d->max_force, d->max_torque);
+    return d;
+  }
+
   void publish_ground_truth()
   {
     if (ground_truth_rate_ <= 0.0)
@@ -264,6 +461,36 @@ private:
       return;
     }
     const auto stamp = rclcpp::Time(static_cast<int64_t>(data_->time * 1e9), RCL_ROS_TIME);
+    if (data_->time >= next_tf_)
+    {
+      next_tf_ = data_->time + 1.0 / ground_truth_rate_;
+      tf2_msgs::msg::TFMessage tf;
+      for (auto& [name, io] : io_)
+      {
+        if (!io.drive || !io.drive->tf || io.root < 0)
+        {
+          continue;
+        }
+        geometry_msgs::msg::TransformStamped t;
+        t.header.stamp = stamp;
+        t.header.frame_id = "world";
+        t.child_frame_id = io.drive->child;
+        const mjtNum* x = data_->xpos + 3 * io.root;
+        const mjtNum* q = data_->xquat + 4 * io.root;
+        t.transform.translation.x = x[0];
+        t.transform.translation.y = x[1];
+        t.transform.translation.z = x[2];
+        t.transform.rotation.w = q[0];
+        t.transform.rotation.x = q[1];
+        t.transform.rotation.y = q[2];
+        t.transform.rotation.z = q[3];
+        tf.transforms.push_back(t);
+      }
+      if (!tf.transforms.empty())
+      {
+        tf_pub_->publish(tf);
+      }
+    }
     for (auto& [name, io] : io_)
     {
       if (!io.odom_pub || io.root < 0 || data_->time < io.next_odom)
@@ -518,6 +745,14 @@ private:
       if (created && ground_truth_rate_ > 0.0)
       {
         io.odom_pub = create_publisher<nav_msgs::msg::Odometry>(e.ns + "/mujoco/ground_truth", 10);
+      }
+      if (created)
+      {
+        io.drive = make_pose_drive(e);
+      }
+      if (io.drive && io.root >= 0)
+      {
+        io.drive->child = std::string(mj_id2name(model_, mjOBJ_BODY, io.root)).substr(entity_prefix(name).size());
       }
       io.root_pos = e.root_pos;
       io.root_quat = e.root_quat;
@@ -941,6 +1176,7 @@ private:
       mju_cross(spin, ang, arm);
       mju_add3(body_lin, lin, spin);
       set_free_body_state(model_, data_, body, body_pos, body_quat, body_lin, ang);
+      hold_pose_drive(name);
       res->result.result = Result::RESULT_OK;
       return;
     }
@@ -958,6 +1194,7 @@ private:
       mju_copy4(data_->mocap_quat + 4 * mocap, body_quat);
     }
     mj_forward(model_, data_);
+    hold_pose_drive(name);
     entity->scene.pos = pos;
     entity->scene.quat = quat;
     res->result.result = Result::RESULT_OK;
@@ -1022,6 +1259,10 @@ private:
       if (scope & Req::SCOPE_TIME)
       {
         data_->time = 0.0;
+      }
+      for (auto& [name, io] : io_)
+      {
+        hold_pose_drive(name);
       }
       reset_pacing_ = true;
     }
@@ -1098,6 +1339,8 @@ private:
   std::set<std::string> removed_;  // deleted world objects
   std::map<std::string, EntityIo> io_;
   bool reset_pacing_{ true };
+  double next_tf_{ 0.0 };
+  rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr tf_pub_;
   bool paused_{ false };  // set_simulation_state (mutex_ held)
 
   std::atomic<bool> stop_{ false };
