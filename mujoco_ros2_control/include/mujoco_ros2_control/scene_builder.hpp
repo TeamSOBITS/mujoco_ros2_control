@@ -65,6 +65,9 @@ struct SceneOptions
   /// Time constant [s] of a first-order filter on the target of every entity position actuator without dynamics
   /// (0 = none). Remote commands arrive in irregular steps; a servo does not jump to each new target either.
   double command_filter{ 0.0 };
+  /// Camera near clipping distance [m] for every camera (0 = MuJoCo's own, 1 % of the model extent: in a room-sized
+  /// world that hides a wrist camera's fingers and held object). Set after every compile, as the extent changes.
+  double camera_near{ 0.0 };
 };
 
 /// "<entity name>/": the prefix of every element of an entity in the scene.

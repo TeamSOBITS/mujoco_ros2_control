@@ -321,6 +321,17 @@ TEST_F(SceneBuilderTest, IntegratorOverride)
   EXPECT_EQ(model_->opt.integrator, mjINT_IMPLICITFAST);
 }
 
+TEST_F(SceneBuilderTest, CameraNearIsAbsolute)
+{
+  rebuild({});
+  const double own = model_->vis.map.znear * model_->stat.extent;
+  options_.camera_near = 0.01;
+  const auto a = bot("a", 5.0, 0.0, 0.0);  // a far entity grows the extent; the near distance stays 1 cm
+  rebuild({ a }, { a });
+  EXPECT_NEAR(model_->vis.map.znear * model_->stat.extent, 0.01, 1e-6);
+  EXPECT_GT(own, 0.0);
+}
+
 TEST_F(SceneBuilderTest, CommandFilterSmoothsPositionTargets)
 {
   options_.command_filter = 0.02;

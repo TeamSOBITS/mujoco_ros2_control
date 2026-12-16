@@ -272,6 +272,10 @@ mjModel* build_scene(const SpecHandle& world_spec, const std::vector<SceneEntity
   {
     error = std::string("compile: ") + mjs_getError(world.get());
   }
+  else if (options.camera_near > 0.0 && model->stat.extent > 0.0)
+  {
+    model->vis.map.znear = static_cast<float>(options.camera_near / model->stat.extent);  // znear is relative
+  }
   return model;
 }
 
